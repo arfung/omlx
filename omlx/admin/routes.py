@@ -103,6 +103,7 @@ from ..model_settings import (
     oq_a8_model_supported,
     validate_kv_compression_settings,
 )
+from ..oqh import remote_search
 from ..oqh.format import is_oqh_checkpoint
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
@@ -831,6 +832,7 @@ class GlobalSettingsRequest(BaseModel):
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
     model_fallback: bool | None = None
     hide_helper_models: bool | None = None
+    single_model_mode: bool | None = None
 
     # Memory enforcement
     memory_prefill_memory_guard: bool | None = None
@@ -940,6 +942,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_sparse_kv_memory_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
+    splash_strict_thinking: bool | None = None
     transformers_engine_enabled: bool | None = None
     latest_transformers_enabled: bool | None = None
 
@@ -1022,6 +1025,7 @@ class OQStartRequest(BaseModel):
     mtp_assistant_model_path: str = ""
     preserve_ngram_table: bool = False
     hadamard: bool = False
+    search_helpers: list[str] = []
 
 
 class HFUploadRequest(BaseModel):
@@ -5222,6 +5226,7 @@ def _global_settings_response(global_settings):
             ],
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
+            "single_model_mode": global_settings.model.single_model_mode,
         },
         "memory": {
             "prefill_memory_guard": global_settings.memory.prefill_memory_guard,
@@ -5340,6 +5345,7 @@ def _global_settings_response(global_settings):
             "splash_sparse_kv_memory_gb": global_settings.integrations.splash_sparse_kv_memory_gb,
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
+            "splash_strict_thinking": global_settings.integrations.splash_strict_thinking,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
             "latest_transformers_enabled": global_settings.integrations.latest_transformers_enabled,
         },
@@ -5631,6 +5637,10 @@ async def update_global_settings(
     if request.hide_helper_models is not None:
         global_settings.model.hide_helper_models = request.hide_helper_models
         runtime_applied.append("hide_helper_models")
+    if request.single_model_mode is not None:
+        global_settings.model.single_model_mode = request.single_model_mode
+        _get_engine_pool().single_model_mode = request.single_model_mode
+        runtime_applied.append("single_model_mode")
 
     # Apply memory guard tier + custom ceiling change (Live)
     if (
@@ -6334,6 +6344,11 @@ async def update_global_settings(
                 f"{SPLASH_MAX_CONCURRENT_REQUESTS}",
             )
         global_settings.integrations.splash_max_concurrent_requests = concurrent
+        integrations_changed = True
+    if "splash_strict_thinking" in request.model_fields_set:
+        global_settings.integrations.splash_strict_thinking = bool(
+            request.splash_strict_thinking
+        )
         integrations_changed = True
     if "transformers_engine_enabled" in request.model_fields_set:
         enabled = bool(request.transformers_engine_enabled)
@@ -10542,11 +10557,18 @@ async def start_oq_quantization(
             mtp_assistant_model_path=request.mtp_assistant_model_path,
             preserve_ngram_table=request.preserve_ngram_table,
             hadamard=request.hadamard,
+            search_helpers=tuple(request.search_helpers),
             trust_remote_code=trust_remote_code,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/api/oq/search-helpers")
+async def list_oq_search_helpers(is_admin: bool = Depends(require_admin)):
+    """Paired CUDA helpers and whether each can share the oQh trellis search now."""
+    return {"helpers": await asyncio.to_thread(remote_search.helpers)}
 
 
 @router.get("/api/oq/tasks")
