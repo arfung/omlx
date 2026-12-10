@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import functools
 import inspect
 import json
 import logging
@@ -6977,6 +6978,7 @@ async def get_logs(
 # =============================================================================
 
 
+@functools.cache
 def _get_engine_info() -> dict:
     """Get commit SHA and GitHub URL for engine packages.
 
@@ -7799,7 +7801,7 @@ def _build_active_models_data() -> dict:
         if callable(get_live_requests):
             try:
                 live = get_live_requests()
-                prefilling.extend(live["prefilling"])
+                prefilling = live["prefilling"]
                 generating.extend(live["generating"])
                 active_requests += len(live["prefilling"]) + len(live["generating"])
             except Exception:  # noqa: BLE001

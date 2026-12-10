@@ -110,6 +110,16 @@ class OqhWriter:
             if index <= first:
                 continue
             header = _complete_header(shard) or {}
+            dropped = sorted(
+                k.removesuffix(".tq_words")
+                for k in header
+                if k.endswith(".tq_words") and k.removesuffix(".tq_words") not in units
+            )
+            if dropped:
+                raise RuntimeError(
+                    f"oQh resume: {shard.name} holds {dropped[0]}, which the plan "
+                    f"no longer encodes; remove {self.output} and build again"
+                )
             finished = [
                 (path, members)
                 for path, members in units.items()
@@ -217,6 +227,18 @@ class OqhWriter:
 
             n, k = self.shapes[gate][-2:]
             jobs.append((f"{base}.gate_up_proj", gate, weights, True, 2 * n, k))
+        if "gate_up" in by:
+            gate_up, gum = by["gate_up"]
+            base = targets.expert_projection(gate_up)[0]
+
+            def weights(a, b, gum=gum):
+                w = oq._float_experts(gum, a, b)
+                if self.scheme.interleaved_gate_up:
+                    w = mx.concatenate([w[:, 0::2], w[:, 1::2]], 1)
+                return w
+
+            n, k = self.shapes[gate_up][-2:]
+            jobs.append((f"{base}.gate_up_proj", gate_up, weights, True, n, k))
         if "down" in by:
             down, dm = by["down"]
             base = targets.expert_projection(down)[0]
