@@ -566,6 +566,7 @@ class ModelSettingsRequest(BaseModel):
     # Security: per-model opt-in for trust_remote_code (issue #926)
     trust_remote_code: bool | None = None
     skip_vision_encoder: bool | None = None
+    compact_experts: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
 
@@ -2750,6 +2751,15 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         vision_encoder_bytes = 0
         if text_only_size and model_info.get("config_model_type") == "mistral_large5":
             vision_encoder_bytes = model_info["estimated_size"] - text_only_size
+        compact_experts_supported = False
+        if model_info.get("config_model_type") == "mistral_large5":
+            from ..patches.mistral_large5.loading import (
+                compact_experts_supported as _compact_experts_supported,
+            )
+
+            compact_experts_supported = _compact_experts_supported(
+                model_info.get("model_path") or ""
+            )
 
         model_data = {
             "id": model_id,
@@ -2823,6 +2833,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "hy4_engram_ssd_offload_supported": hy4_engram_ssd_offload_supported,
             "skip_vision_encoder_supported": vision_encoder_bytes > 0,
             "vision_encoder_bytes": vision_encoder_bytes,
+            "compact_experts_supported": compact_experts_supported,
             "is_paroquant": is_paroquant,
             "paroquant_reason": paroquant_reason,
             "activation_fp16_supported": activation_fp16_supported,
@@ -3804,6 +3815,8 @@ async def update_model_settings(
         current_settings.trust_remote_code = bool(request.trust_remote_code)
     if "skip_vision_encoder" in sent:
         current_settings.skip_vision_encoder = bool(request.skip_vision_encoder)
+    if "compact_experts" in sent:
+        current_settings.compact_experts = bool(request.compact_experts)
     if "embedding_audio_enabled" in sent:
         current_settings.embedding_audio_enabled = bool(
             request.embedding_audio_enabled

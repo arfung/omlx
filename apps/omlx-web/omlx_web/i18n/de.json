@@ -1372,6 +1372,8 @@
   "modal.model_settings.ssd_ngram_offload_forced": "Erforderlich, da das Laden in den Arbeitsspeicher das konfigurierte Modellspeicherlimit überschreitet.",
   "modal.model_settings.skip_vision_encoder": "Bild-Encoder überspringen",
   "modal.model_settings.skip_vision_encoder_hint": "Bild- und Videoeingaben funktionieren nicht mehr. Gibt etwa {size} frei.",
+  "modal.model_settings.compact_experts": "Expertengewichte verdichten",
+  "modal.model_settings.compact_experts_hint": "Entfernt beim Laden Expertenkanäle, die exakt null sind. Die Ausgabe bleibt gleich. Gibt bei Checkpoints mit solchen Kanälen Speicher frei.",
   "modal.model_settings.deepseek_v41_ced_prefill": "CED-Prefill-Beschleunigung (DeepSeek V4.1)",
   "modal.model_settings.deepseek_v41_ced_prefill_hint": "Verbessert die Prefill-Geschwindigkeit in getesteten Konfigurationen um etwa 74–79%. Nutzt die Causal-Encoder-Decoder-Architektur des Modells, um den Rechenaufwand beim Decoder-Prefill zu senken.",
   "modal.model_settings.prefill_helper": "Prefill Accelerator",

@@ -1372,6 +1372,8 @@
   "modal.model_settings.ssd_ngram_offload_forced": "Required because resident loading exceeds the configured model-memory limit.",
   "modal.model_settings.skip_vision_encoder": "Пропустить визуальный кодировщик",
   "modal.model_settings.skip_vision_encoder_hint": "Ввод изображений и видео перестаёт работать. Освобождает около {size}.",
+  "modal.model_settings.compact_experts": "Сжать веса экспертов",
+  "modal.model_settings.compact_experts_hint": "При загрузке удаляет каналы экспертов, которые в точности равны нулю. Вывод не меняется. Освобождает память на чекпойнтах, где такие каналы есть.",
   "modal.model_settings.deepseek_v41_ced_prefill": "CED Prefill Acceleration (DeepSeek V4.1)",
   "modal.model_settings.deepseek_v41_ced_prefill_hint": "Ускоряет префилл примерно на 74–79 % в протестированных конфигурациях. Использует архитектуру Causal Encoder–Decoder модели, чтобы сократить вычисления префилла декодера.",
   "modal.model_settings.prefill_helper": "Prefill Accelerator",

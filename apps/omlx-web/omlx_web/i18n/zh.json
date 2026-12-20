@@ -1372,6 +1372,8 @@
   "modal.model_settings.ssd_ngram_offload_forced": "必需，因为常驻加载超出了配置的模型内存上限。",
   "modal.model_settings.skip_vision_encoder": "跳过视觉编码器",
   "modal.model_settings.skip_vision_encoder_hint": "图片和视频输入将无法使用，可释放约 {size}。",
+  "modal.model_settings.compact_experts": "压缩专家权重",
+  "modal.model_settings.compact_experts_hint": "加载时移除恰好为零的专家通道，输出不变。对含有此类通道的检查点可释放内存。",
   "modal.model_settings.deepseek_v41_ced_prefill": "CED 预填充加速（DeepSeek V4.1）",
   "modal.model_settings.deepseek_v41_ced_prefill_hint": "在测试配置下将预填充速度提升约 74–79%。利用模型的因果编码器–解码器（Causal Encoder–Decoder）架构减少解码器的预填充计算量。",
   "modal.model_settings.prefill_helper": "预填充加速器",

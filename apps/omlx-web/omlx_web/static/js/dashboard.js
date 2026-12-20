@@ -2350,6 +2350,7 @@
                     hy4_engram_ssd_offload: s.hy4_engram_ssd_offload === true,
                     hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
                     skip_vision_encoder: s.skip_vision_encoder === true,
+                    compact_experts: s.compact_experts === true,
                     enableThinkingBudget: !!(s.thinking_budget_tokens),
                     thinking_budget_tokens: s.thinking_budget_tokens || null,
                     enableGpuPowerLimit: !!(s.gpu_power_limit_w),
@@ -3790,6 +3791,9 @@
                 }
                 if (this.selectedModel?.skip_vision_encoder_supported) {
                     payload.skip_vision_encoder = !!ms.skip_vision_encoder;
+                }
+                if (this.selectedModel?.compact_experts_supported) {
+                    payload.compact_experts = !!ms.compact_experts;
                 }
                 if (isDiffusion) {
                     Object.assign(payload, {

@@ -426,8 +426,26 @@ def test_compaction_requires_two_mxfp4_projections() -> None:
     assert mistral5_loading._compact_candidates(cfg) == {prefix: 2}
 
 
+def test_compact_experts_supported_reads_the_checkpoint_config(tmp_path) -> None:
+    cfg = _tiny_config()
+    assert not mistral5_loading.compact_experts_supported(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
+    assert not mistral5_loading.compact_experts_supported(tmp_path)
+    text = cfg.text_config
+    text.moe_latent_size = 1536
+    text.moe_intermediate_size = 7168
+    text.n_routed_experts = 512
+    text.num_experts_per_tok = 10
+    prefix = "language_model.model.layers.2.mlp.switch_mlp."
+    spec = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+    cfg.quantization = {"group_size": 64, "bits": 3, "mode": "affine"}
+    cfg.quantization.update({prefix + "w1": spec, prefix + "w2": spec})
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
+    assert mistral5_loading.compact_experts_supported(tmp_path)
+
+
 @needs_nax
-@pytest.mark.parametrize("mode", ["partial", "failed", "ok"])
+@pytest.mark.parametrize("mode", ["off", "partial", "failed", "ok"])
 def test_compact_load_policy(tmp_path, monkeypatch, mode):
     cfg = _tiny_config()
     source = Model(cfg)
@@ -459,8 +477,8 @@ def test_compact_load_policy(tmp_path, monkeypatch, mode):
     )
     monkeypatch.setattr(mistral5_compact, "_can_prefill", check)
     monkeypatch.setattr(mistral5_loading, "pack_available", pack)
-    loaded, _ = mistral5_loading.load(tmp_path)
-    expected = ["check"] * (1 if mode == "failed" else 4)
+    loaded, _ = mistral5_loading.load(tmp_path, compact_experts=mode != "off")
+    expected = ["check"] * {"off": 0, "failed": 1}.get(mode, 4)
     expected += ["read", "pack"] * 2 if mode == "ok" else ["read"] * 2
     assert events == expected
     ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)

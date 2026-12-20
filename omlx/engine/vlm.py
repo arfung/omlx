@@ -2308,6 +2308,9 @@ class VLMBatchedEngine(BaseEngine):
                         load_vision=not bool(
                             getattr(self._model_settings, "skip_vision_encoder", False)
                         ),
+                        compact_experts=bool(
+                            getattr(self._model_settings, "compact_experts", False)
+                        ),
                         trust_remote_code=self._trust_remote_code,
                     )
                 if model_type in INKLING2_MODEL_TYPES:

@@ -228,6 +228,42 @@ class TestListModelsSettings:
             assert models[model_id]["skip_vision_encoder_supported"] is False
             assert models[model_id]["vision_encoder_bytes"] == 0
 
+    def test_list_models_offers_compact_experts_for_mistral5_mxfp4_experts(self):
+        pool = MagicMock()
+        pool.get_status.return_value = {
+            "models": [
+                {
+                    "id": model_id,
+                    "model_path": f"/models/{model_id}",
+                    "config_model_type": config_model_type,
+                    "estimated_size": 1000,
+                }
+                for model_id, config_model_type in (
+                    ("ml5-q4", "mistral_large5"),
+                    ("ml5-q3", "mistral_large5"),
+                    ("qwen-q4", "qwen4_moe"),
+                )
+            ]
+        }
+        manager = MagicMock()
+        manager.get_all_settings.return_value = {}
+
+        with (
+            patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+            patch.object(admin_routes, "_get_settings_manager", return_value=manager),
+            patch.object(admin_routes, "_get_server_state", return_value=None),
+            patch(
+                "omlx.patches.mistral_large5.loading.compact_experts_supported",
+                side_effect=lambda path: str(path).endswith("q4"),
+            ),
+        ):
+            result = asyncio.run(admin_routes.list_models(is_admin=True))
+
+        models = {m["id"]: m for m in result["models"]}
+        assert models["ml5-q4"]["compact_experts_supported"] is True
+        assert models["ml5-q3"]["compact_experts_supported"] is False
+        assert models["qwen-q4"]["compact_experts_supported"] is False
+
     def test_list_models_adds_display_name_without_changing_id(self, tmp_path):
         """Ensure nested model paths only affect UI display names."""
         model_root = tmp_path / "models"

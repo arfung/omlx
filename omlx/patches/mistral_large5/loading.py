@@ -62,6 +62,15 @@ def _compact_candidates(config: ModelConfig) -> dict[str, int]:
     return candidates
 
 
+def compact_experts_supported(path: str | Path) -> bool:
+    """Whether the checkpoint at ``path`` has the layout ``compact_experts`` packs."""
+    try:
+        raw = json.loads((Path(path) / "config.json").read_text(encoding="utf-8"))
+        return bool(_compact_candidates(ModelConfig.from_dict(raw)))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 _VISION_WEIGHT_PREFIXES = ("vision_tower.", "multi_modal_projector.")
 
 
@@ -72,9 +81,15 @@ def load(
     lazy: bool = False,
     load_mtp: bool = False,
     load_vision: bool = True,
+    compact_experts: bool = False,
     **kwargs: Any,
 ) -> tuple[Model, Any]:
-    """Load a converted Mistral Large 5 MLX checkpoint and its processor."""
+    """Load a converted Mistral Large 5 MLX checkpoint and its processor.
+
+    ``compact_experts`` drops the routed expert channels that are exactly zero
+    (see ``compact``). The outputs stay the same; the original weights load
+    when it is off or the checkpoint, device or kernel check does not allow it.
+    """
     del kwargs
     model_path = Path(path)
     config_path = model_path / "config.json"
@@ -99,7 +114,7 @@ def load(
     has_mtp_weights = False
     pending = (
         _compact_candidates(config)
-        if not lazy and mx.default_device() == mx.gpu
+        if compact_experts and not lazy and mx.default_device() == mx.gpu
         else {}
     )
     checked_plans = frozenset()
@@ -113,6 +128,11 @@ def load(
             )
         if not checked_plans:
             pending = {}
+    if compact_experts and not pending:
+        logger.warning(
+            "Expert compaction is on but does not apply to this load; "
+            "using original weights"
+        )
     packed = {}
     for shard in shards:
         values = mx.load(str(shard)) if lazy else _load_shard(shard, skipped)

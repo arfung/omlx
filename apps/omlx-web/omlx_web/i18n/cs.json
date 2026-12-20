@@ -1372,6 +1372,8 @@
   "modal.model_settings.ssd_ngram_offload_forced": "Vyžadováno, protože rezidentní načtení překračuje nastavený limit paměti modelu.",
   "modal.model_settings.skip_vision_encoder": "Vynechat kodér vidění",
   "modal.model_settings.skip_vision_encoder_hint": "Vstup obrázků a videa přestane fungovat. Uvolní přibližně {size}.",
+  "modal.model_settings.compact_experts": "Zhutnit váhy expertů",
+  "modal.model_settings.compact_experts_hint": "Při načítání odstraní kanály expertů, které jsou přesně nulové. Výstup zůstává stejný. Uvolní paměť u checkpointů, které takové kanály obsahují.",
   "modal.model_settings.deepseek_v41_ced_prefill": "Zrychlení CED prefilled (DeepSeek V4.1)",
   "modal.model_settings.deepseek_v41_ced_prefill_hint": "V testovaných konfiguracích zlepšuje rychlost prefillu přibližně o 74–79 %. Využívá architekturu modelu Causal Encoder–Decoder ke snížení výpočtu prefillu dekodéru.",
   "modal.model_settings.prefill_helper": "Prefill Accelerator",

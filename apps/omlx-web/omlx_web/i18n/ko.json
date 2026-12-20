@@ -1372,6 +1372,8 @@
   "modal.model_settings.ssd_ngram_offload_forced": "resident 로드가 설정된 모델 메모리 한도를 초과하므로 이 옵션이 필요합니다.",
   "modal.model_settings.skip_vision_encoder": "비전 인코더 제외",
   "modal.model_settings.skip_vision_encoder_hint": "이미지·영상 입력을 쓸 수 없는 대신 약 {size}를 더 확보합니다.",
+  "modal.model_settings.compact_experts": "전문가 가중치 압축",
+  "modal.model_settings.compact_experts_hint": "모델을 불러올 때 값이 정확히 0인 전문가 채널을 제거합니다. 출력은 그대로입니다. 해당 채널이 있는 체크포인트에서 메모리를 확보합니다.",
   "modal.model_settings.deepseek_v41_ced_prefill": "CED Prefill Acceleration (DeepSeek V4.1)",
   "modal.model_settings.deepseek_v41_ced_prefill_hint": "테스트한 구성에서 prefill 속도를 약 74–79% 높입니다. 모델의 Causal Encoder–Decoder 구조를 활용해 디코더 prefill 연산을 줄입니다.",
   "modal.model_settings.prefill_helper": "Prefill Accelerator",

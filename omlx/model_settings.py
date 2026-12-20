@@ -711,6 +711,10 @@ class ModelSettings:
 
     skip_vision_encoder: bool = False
 
+    # Mistral Large 5 checkpoints with MXFP4 routed experts: drop the expert
+    # channels that are exactly zero at load. Outputs stay the same.
+    compact_experts: bool = False
+
     # Embedding models with an audio tower (EmbeddingGemma 2): load it so
     # /v1/embeddings accepts items[].audio. Off by default because the tower is
     # resident even for text-only requests (EmbeddingGemma 2: 0.88 -> 1.46 GB).
