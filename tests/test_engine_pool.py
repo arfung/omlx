@@ -781,6 +781,42 @@ class TestQwenCpuShareMemoryEstimate:
         assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 1000
         assert pool._entry_runtime_resident_size(entry, skip) == 700
 
+    def test_mistral5_compacted_experts_are_not_charged(self, monkeypatch):
+        from omlx.custom_kernels import nax
+        from omlx.patches.mistral_large5 import compact_estimate
+
+        entry = EngineEntry(
+            model_id="ml5",
+            model_path="/tmp/ml5",
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=1000,
+            text_only_size=700,
+            config_model_type="mistral_large5",
+        )
+        pool = _make_pool()
+        monkeypatch.setattr(
+            compact_estimate, "compaction_saving_bytes", lambda path: 250
+        )
+        monkeypatch.setattr(nax, "is_nax_available", lambda: True)
+        compact = ModelSettings(compact_experts=True)
+        both = ModelSettings(compact_experts=True, skip_vision_encoder=True)
+        offload = ModelSettings(compact_experts=True, moe_expert_offload_enabled=True)
+
+        assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 1000
+        assert pool._entry_runtime_resident_size(entry, compact) == 750
+        assert pool._entry_runtime_resident_size(entry, both) == 450
+        # The load keeps the original bank when experts stream from disk.
+        assert pool._entry_runtime_resident_size(
+            entry, offload
+        ) == pool._entry_runtime_resident_size(
+            entry, ModelSettings(moe_expert_offload_enabled=True)
+        )
+
+        # The load packs only on GPUs with the NAX kernels.
+        monkeypatch.setattr(nax, "is_nax_available", lambda: False)
+        assert pool._entry_runtime_resident_size(entry, compact) == 1000
+
     @pytest.mark.parametrize("config_model_type", ["qwen4_exp", "qwen4_moe"])
     def test_qwen4_ple_offload_reduces_resident_projection(
         self, tmp_path, config_model_type

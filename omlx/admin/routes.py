@@ -3164,6 +3164,19 @@ def _release_unused_helper(
     asyncio.get_running_loop().run_in_executor(None, release_prefill_helper, node_id)
 
 
+def _warm_compaction_estimate(model_path: str) -> None:
+    """Size the packed checkpoint off the event loop, ahead of the next load.
+
+    The first estimate reads every routed expert down projection, about 20 s
+    for NemoChonk Flash; the memory check would otherwise wait for it.
+    """
+    from ..patches.mistral_large5.compact_estimate import compaction_saving_bytes
+
+    asyncio.get_running_loop().run_in_executor(
+        None, compaction_saving_bytes, model_path
+    )
+
+
 @router.put("/api/models/{model_id}/settings")
 async def update_model_settings(
     model_id: str,
@@ -3817,6 +3830,8 @@ async def update_model_settings(
         current_settings.skip_vision_encoder = bool(request.skip_vision_encoder)
     if "compact_experts" in sent:
         current_settings.compact_experts = bool(request.compact_experts)
+        if current_settings.compact_experts:
+            _warm_compaction_estimate(entry.model_path)
     if "embedding_audio_enabled" in sent:
         current_settings.embedding_audio_enabled = bool(
             request.embedding_audio_enabled

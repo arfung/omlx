@@ -681,6 +681,27 @@ class EnginePool:
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):
             base = min(base, entry.text_only_size)
+        if (
+            entry.config_model_type == "mistral_large5"
+            and getattr(runtime_settings, "compact_experts", False)
+            and not getattr(runtime_settings, "moe_expert_offload_enabled", False)
+        ):
+            from .custom_kernels.nax import is_nax_available
+
+            # The load packs only on these GPUs; elsewhere it keeps the full bank.
+            if is_nax_available():
+                from .patches.mistral_large5.compact_estimate import (
+                    compaction_saving_bytes,
+                )
+
+                saved = compaction_saving_bytes(entry.model_path)
+                if saved and log_decision:
+                    logger.info(
+                        "Expert compaction takes %s off the projected memory for %s",
+                        format_size(saved),
+                        entry.model_id,
+                    )
+                base = max(0, base - saved)
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently

@@ -197,6 +197,27 @@ async def test_loopcd_needs_a_looped_checkpoint_and_reloads_it():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_compact_experts_sizes_the_checkpoint_when_switched_on(enabled):
+    pool, entry = _failed_pool()
+    settings = ModelSettings()
+
+    with patch.object(admin_routes, "_warm_compaction_estimate") as warm:
+        result = await _update_settings(
+            pool,
+            settings,
+            admin_routes.ModelSettingsRequest(compact_experts=enabled),
+        )
+
+    assert settings.compact_experts is enabled
+    if enabled:
+        warm.assert_called_once_with(entry.model_path)
+    else:
+        warm.assert_not_called()
+    assert "requires_reload" in result
+
+
+@pytest.mark.asyncio
 async def test_load_time_setting_change_clears_cached_failure():
     pool, entry = _failed_pool()
     settings = ModelSettings(trust_remote_code=False)
