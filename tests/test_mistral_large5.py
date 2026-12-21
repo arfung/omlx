@@ -206,6 +206,7 @@ def test_indexer_scores_read_the_key_cache_in_place(rows: int, heads: int) -> No
     assert grown < alone.nbytes // 2
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 def test_fused_kernels_match_pure_mlx_path() -> None:
     mx.random.seed(99)
     streams = mx.random.normal((2, 3, 3, 128)).astype(mx.bfloat16)
