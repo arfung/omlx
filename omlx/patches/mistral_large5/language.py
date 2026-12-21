@@ -14,6 +14,7 @@ from mlx_vlm.models.base import LanguageModelOutput
 from ...custom_kernels.nax import is_nax_available
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
+from . import rows_cache
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import affine_decode_head, wide_read2_rms_norm
@@ -164,6 +165,9 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             next_topk = shared_topk_idx
         else:
+            if rows_cache.ENABLED and type(cache) is CacheList:
+                # This request's cache joins a batch as a row, not as padded arrays.
+                rows_cache.mark(cache)
             mixer_out, next_topk = self.self_attn(
                 mixer_in, mask=mask, cache=cache, shared_topk_idx=shared_topk_idx
             )
@@ -298,6 +302,10 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_decode_enabled = active
         self._omlx_mtp_chain = active
         self._omlx_mtp_head_hidden_normed = True
+        # Several requests may draft in one batch, each rolled back by its own
+        # accepted count (rollback_speculative_cache takes a list).
+        self._omlx_mtp_multi_request = active and rows_cache.ENABLED
+        self._omlx_mtp_batch_rollback = active and rows_cache.ENABLED
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)
@@ -382,7 +390,17 @@ class LanguageModel(nn.Module):
         accepted: Any,
         block_size: int,
     ) -> int:
-        """Rewind KV caches and replay GDP recurrent states to the accepted prefix."""
+        """Rewind KV caches and replay GDP recurrent states to the accepted prefix.
+
+        ``accepted`` is one count, or one per request of a batch.
+        """
+        if isinstance(accepted, mx.array):
+            accepted = accepted.reshape(-1).tolist()
+        if isinstance(accepted, (list, tuple)):
+            counts = [int(a) for a in accepted]
+            if len(set(counts)) > 1:
+                return self._rollback_rows(caches, gdn_states, counts, int(block_size))
+            accepted = counts[0]
         accepted = int(accepted)
         n_keep = accepted + 1
         trim = int(block_size) - n_keep
@@ -436,6 +454,74 @@ class LanguageModel(nn.Module):
             else:
                 cache.trim(trim)
         return accepted
+
+    def _rollback_rows(
+        self,
+        caches: list[Any],
+        gdn_states: list[Any] | None,
+        counts: list[int],
+        block_size: int,
+    ) -> int:
+        """Rollback of a batch whose requests accepted different counts."""
+        keeps = [count + 1 for count in counts]
+        n_recurrent = sum(1 for c in caches if c is not None and _is_recurrent_cache(c))
+        if n_recurrent and len(gdn_states or ()) < n_recurrent:
+            raise RuntimeError(
+                f"mistral_large5 rollback: {len(gdn_states or ())} captured GDP "
+                f"states for {n_recurrent} recurrent layers"
+            )
+        padded: list[Any] = []
+        gdn_idx = 0
+        for cache in caches:
+            if cache is None:
+                continue
+            if _is_recurrent_cache(cache):
+                assert gdn_states is not None
+                entry = gdn_states[gdn_idx]
+                gdn_idx += 1
+                if entry and entry[0] == "snapshot":
+                    _, state_hist, conv_input, kernel_size = entry
+                    states = [
+                        state_hist[b : b + 1, n - 1] for b, n in enumerate(keeps)
+                    ]
+                else:
+                    q, k, v, g, beta, init_state, conv_input, kernel_size, mask = entry
+                    states = []
+                    for b, n in enumerate(keeps):
+                        if n >= block_size:
+                            states.append(cache[1][b : b + 1])
+                            continue
+                        _, state_n = gdp_recurrence(
+                            q[b : b + 1, :n],
+                            k[b : b + 1, :n],
+                            v[b : b + 1, :n],
+                            g[b : b + 1, :n],
+                            beta[b : b + 1, :n],
+                            state=None if init_state is None else init_state[b : b + 1],
+                            mask=mask[b : b + 1, :n] if mask is not None else None,
+                        )
+                        states.append(state_n)
+                cache[0] = mx.concatenate(
+                    [
+                        conv_input[b : b + 1, n : n + kernel_size - 1]
+                        for b, n in enumerate(keeps)
+                    ],
+                    axis=0,
+                )
+                cache[1] = mx.concatenate(states, axis=0)
+            elif type(cache) is rows_cache.SparseRows:
+                cache.trim_rows([block_size - n for n in keeps])
+            else:
+                padded.append(cache)
+        if padded:
+            # Padded batch arrays: trim, then shift each shorter row (a copy).
+            from mlx_vlm.speculative.cache_state import (
+                _trim_append_caches,
+                iter_leaf_caches,
+            )
+
+            _trim_append_caches(iter_leaf_caches(padded), keeps, block_size)
+        return max(counts)
 
     def __call__(
         self,
