@@ -805,7 +805,14 @@ class TestQwenCpuShareMemoryEstimate:
         both = ModelSettings(compact_experts=True, skip_vision_encoder=True)
         offload = ModelSettings(compact_experts=True, moe_expert_offload_enabled=True)
 
-        assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 1000
+        # Compaction is on by default, as upstream always packs.
+        assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 750
+        assert (
+            pool._entry_runtime_resident_size(
+                entry, ModelSettings(compact_experts=False)
+            )
+            == 1000
+        )
         assert pool._entry_runtime_resident_size(entry, compact) == 750
         assert pool._entry_runtime_resident_size(entry, both) == 450
         # The load keeps the original bank when experts stream from disk.

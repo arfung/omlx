@@ -687,7 +687,7 @@ class EnginePool:
             base = min(base, entry.text_only_size)
         if (
             entry.config_model_type == "mistral_large5"
-            and getattr(runtime_settings, "compact_experts", False)
+            and getattr(runtime_settings, "compact_experts", True)
             and not getattr(runtime_settings, "moe_expert_offload_enabled", False)
         ):
             from .custom_kernels.nax import is_nax_available
@@ -1378,7 +1378,7 @@ class EnginePool:
         add("external_engine", data.get("external_engine") or None)
         add("index_cache_freq", normalized_index_cache_freq())
         add("skip_vision_encoder", bool(data.get("skip_vision_encoder", False)))
-        add("compact_experts", bool(data.get("compact_experts", False)))
+        add("compact_experts", bool(data.get("compact_experts", True)))
         # Embedding audio tower residency is decided at load. The audio length
         # only matters while the tower is loaded.
         audio_active = bool(data.get("embedding_audio_enabled", False))

@@ -715,8 +715,9 @@ class ModelSettings:
     skip_vision_encoder: bool = False
 
     # Mistral Large 5 checkpoints with MXFP4 routed experts: drop the expert
-    # channels that are exactly zero at load. Outputs stay the same.
-    compact_experts: bool = False
+    # channels that are exactly zero at load. Outputs stay the same. On by
+    # default, as upstream always packs; turn it off to load the original bank.
+    compact_experts: bool = True
 
     # Embedding models with an audio tower (EmbeddingGemma 2): load it so
     # /v1/embeddings accepts items[].audio. Off by default because the tower is

@@ -81,14 +81,15 @@ def load(
     lazy: bool = False,
     load_mtp: bool = False,
     load_vision: bool = True,
-    compact_experts: bool = False,
+    compact_experts: bool = True,
     **kwargs: Any,
 ) -> tuple[Model, Any]:
     """Load a converted Mistral Large 5 MLX checkpoint and its processor.
 
-    ``compact_experts`` drops the routed expert channels that are exactly zero
-    (see ``compact``). The outputs stay the same; the original weights load
-    when it is off or the checkpoint, device or kernel check does not allow it.
+    ``compact_experts`` (on by default, as upstream) drops the routed expert
+    channels that are exactly zero (see ``compact``). The outputs stay the same;
+    the original weights load when it is off or the checkpoint, device or kernel
+    check does not allow it.
     """
     del kwargs
     model_path = Path(path)
@@ -112,11 +113,8 @@ def load(
         skipped += ("language_model.mtp.",)
     weights: dict[str, mx.array] = {}
     has_mtp_weights = False
-    pending = (
-        _compact_candidates(config)
-        if compact_experts and not lazy and mx.default_device() == mx.gpu
-        else {}
-    )
+    candidates = _compact_candidates(config) if compact_experts else {}
+    pending = candidates if not lazy and mx.default_device() == mx.gpu else {}
     checked_plans = frozenset()
     if pending:
         try:
@@ -128,9 +126,9 @@ def load(
             )
         if not checked_plans:
             pending = {}
-    if compact_experts and not pending:
+    if candidates and not pending and not lazy:
         logger.warning(
-            "Expert compaction is on but does not apply to this load; "
+            "Expert compaction is on but this device cannot pack the experts; "
             "using original weights"
         )
     packed = {}

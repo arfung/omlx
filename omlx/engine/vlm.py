@@ -2309,7 +2309,7 @@ class VLMBatchedEngine(BaseEngine):
                             getattr(self._model_settings, "skip_vision_encoder", False)
                         ),
                         compact_experts=bool(
-                            getattr(self._model_settings, "compact_experts", False)
+                            getattr(self._model_settings, "compact_experts", True)
                         ),
                         trust_remote_code=self._trust_remote_code,
                     )

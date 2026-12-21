@@ -2354,7 +2354,7 @@
                     hy4_engram_ssd_offload: s.hy4_engram_ssd_offload === true,
                     hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
                     skip_vision_encoder: s.skip_vision_encoder === true,
-                    compact_experts: s.compact_experts === true,
+                    compact_experts: s.compact_experts !== false,
                     enableThinkingBudget: !!(s.thinking_budget_tokens),
                     thinking_budget_tokens: s.thinking_budget_tokens || null,
                     enableGpuPowerLimit: !!(s.gpu_power_limit_w),
