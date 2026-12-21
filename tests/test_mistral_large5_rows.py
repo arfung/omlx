@@ -22,6 +22,8 @@ def lm(monkeypatch):
     monkeypatch.setattr(rows_cache, "ENABLED", True)
     mx.random.seed(123)
     model = Model(_tiny_config(index_topk=4)).language_model
+    model.attach_mtp()
+    model.configure_mtp(True)
     mx.eval(model.parameters())
     return model
 
@@ -43,10 +45,22 @@ def test_a_request_cache_stays_a_plain_cache_list_and_is_marked(lm):
     assert all(c._omlx_rows is SparseRows for c in sparse)
 
 
-def test_switch_off_leaves_batches_padded(monkeypatch):
-    monkeypatch.setattr(rows_cache, "ENABLED", False)
+def test_lightning_mtp_turns_batch_drafting_on(lm):
+    assert lm._omlx_mtp_multi_request is True
+    assert lm._omlx_mtp_batch_rollback is True
+    lm.configure_mtp(False)
+    assert lm._omlx_mtp_multi_request is False
+    assert not any(hasattr(c, "_omlx_rows") for c in _prefilled(lm, PREFIXES[0]))
+
+
+@pytest.mark.parametrize("mtp", [True, False])
+def test_off_switch_or_no_mtp_leaves_batches_padded(monkeypatch, mtp):
+    monkeypatch.setattr(rows_cache, "ENABLED", mtp is False)
     mx.random.seed(123)
     lm = Model(_tiny_config(index_topk=4)).language_model
+    lm.attach_mtp()
+    lm.configure_mtp(mtp)
+    assert lm._omlx_mtp_multi_request is False
     caches = [_prefilled(lm, p) for p in PREFIXES]
     assert not any(hasattr(c, "_omlx_rows") for c in caches[0])
     merged = _patched_merge_caches(caches)

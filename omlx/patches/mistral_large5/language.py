@@ -37,6 +37,9 @@ def _is_recurrent_cache(cache: Any) -> bool:
 class MistralLarge5DecoderLayer(nn.Module):
     """One wide-residual hybrid block: GDP or SparseMQA mixer + optional FFN/MoE."""
 
+    # Set by configure_mtp: batches keep this layer's caches as per-request rows.
+    _omlx_rows = False
+
     def __init__(self, config: TextConfig, spec: MistralLarge5LayerSpec) -> None:
         super().__init__()
         self.spec = spec
@@ -165,7 +168,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             next_topk = shared_topk_idx
         else:
-            if rows_cache.ENABLED and type(cache) is CacheList:
+            if self._omlx_rows and rows_cache.ENABLED and type(cache) is CacheList:
                 # This request's cache joins a batch as a row, not as padded arrays.
                 rows_cache.mark(cache)
             mixer_out, next_topk = self.self_attn(
@@ -304,8 +307,11 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_head_hidden_normed = True
         # Several requests may draft in one batch, each rolled back by its own
         # accepted count (rollback_speculative_cache takes a list).
-        self._omlx_mtp_multi_request = active and rows_cache.ENABLED
-        self._omlx_mtp_batch_rollback = active and rows_cache.ENABLED
+        rows = active and rows_cache.ENABLED
+        self._omlx_mtp_multi_request = rows
+        self._omlx_mtp_batch_rollback = rows
+        for layer in self.model.layers:
+            layer._omlx_rows = rows
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)
