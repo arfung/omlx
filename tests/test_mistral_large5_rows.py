@@ -60,7 +60,8 @@ def test_off_switch_or_no_mtp_leaves_batches_padded(monkeypatch, mtp):
     lm = Model(_tiny_config(index_topk=4)).language_model
     lm.attach_mtp()
     lm.configure_mtp(mtp)
-    assert lm._omlx_mtp_multi_request is False
+    # With the switch off, upstream's padded batch layers still draft together.
+    assert lm._omlx_mtp_multi_request is bool(mtp)
     caches = [_prefilled(lm, p) for p in PREFIXES]
     assert not any(hasattr(c, "_omlx_rows") for c in caches[0])
     merged = _patched_merge_caches(caches)
