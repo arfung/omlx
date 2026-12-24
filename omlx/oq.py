@@ -726,6 +726,27 @@ def _ernie5_5_fixed_spec(path: str, config: dict) -> dict | bool | None:
     return dict(_ERNIE5_5_SOURCE_SPEC)
 
 
+def _is_hy_v4_dfly21_tensor(path: str, config: dict) -> bool:
+    """A DFly2.1 drafter weight (Hy4.1 Flash); the loader takes these only dense.
+
+    The DFly2.1 loader (jundot/omlx#7000) accepts the drafter in its release
+    dtype, or with Tencent's packed INT4 logit correction. An oQ build with the
+    usual 8-bit affine drafter fails to load. The drafter is 0.85B parameters,
+    1.6 GiB in BF16. DFly2 (Hy4 Flash) drafters keep the 8-bit floor.
+    """
+    if not _is_hy_v4_config(config):
+        return False
+    if ".dfly." not in path and ".dfly_layers." not in path:
+        return False
+    return bool(
+        config.get("dfly_sample_from_anchor")
+        or config.get("dfly_mtp_fusion") == "fuse012"
+        or (config.get("dfly_mtp_fusion") is None and config.get("dfly_use_mtp_fuse012"))
+        or config.get("dfly_enable_logit_correction")
+        or config.get("dfly_has_own_lm_head")
+    )
+
+
 def _is_hy_v4_engram_table(path: str, config: dict) -> bool:
     """Hy4-flash's hashed n-gram tables (about 31.7 GB each in BF16).
 
@@ -815,6 +836,8 @@ def universal_quant_predicate(
     if indexer_override is not None:
         return indexer_override
     if _is_hy_v4_config(config) and path.endswith(_HY_V4_FP32_PROJECTIONS):
+        return False
+    if _is_hy_v4_dfly21_tensor(path, config):
         return False
 
     tc = config.get("text_config", {})

@@ -12047,3 +12047,47 @@ class TestLayerFisherReferences:
         args, _ = oq_sensitivity._copied((blocks,), {})
         blocks.append(mx.ones((1, 2, 4)))
         assert args[0].raw is None
+
+
+_HY41_DFLY21 = {
+    "model_type": "hy_v4_flash",
+    "dfly_num_hidden_layers": 5,
+    "dfly_sample_from_anchor": True,
+    "dfly_mtp_fusion": "fuse012",
+    "dfly_enable_logit_correction": True,
+    "text_config": {"num_hidden_layers": 42, "hidden_size": 3072},
+}
+_HY4_DFLY2 = {
+    "model_type": "hy_v4_flash",
+    "dfly_num_hidden_layers": 5,
+    "dfly_mtp_fusion": "slot0",
+    "text_config": {"num_hidden_layers": 42, "hidden_size": 3072},
+}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "language_model.dfly.layers.0.mlp.gate_proj",
+        "language_model.dfly.layers.4.self_attn.q_b_proj",
+        "language_model.dfly.logit_correction.out_proj",
+        "model.dfly_layers.0.mlp.down_proj",
+    ],
+)
+def test_hy41_dfly21_drafter_stays_dense(path):
+    """The DFly2.1 loader rejects an affine-quantized drafter (#7000)."""
+    from omlx.oq import universal_quant_predicate
+
+    for level in (3, 4, 6, 8):
+        assert universal_quant_predicate(path, None, _HY41_DFLY21, level) is False
+    # The Hy4 Flash DFly2 drafter keeps the normal (8-bit floor) treatment.
+    assert universal_quant_predicate(path, None, _HY4_DFLY2, 4) is not False
+
+
+def test_hy41_trunk_is_not_affected_by_dfly21_rule():
+    from omlx.oq import universal_quant_predicate
+
+    path = "language_model.model.layers.5.self_attn.q_b_proj"
+    assert universal_quant_predicate(path, None, _HY41_DFLY21, 4) == (
+        universal_quant_predicate(path, None, _HY4_DFLY2, 4)
+    )
