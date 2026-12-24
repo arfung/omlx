@@ -10,7 +10,7 @@ import mlx.nn as nn
 import numpy as np
 
 from ..deepseek_v41.storage import DiskEngramEmbedding
-from . import exact, index_decode, indexing, verify_dispatch
+from . import exact, fused, index_decode, indexing, verify_dispatch
 from .config import TextConfig
 from .engram_ssd import open_embedding
 from .rope import TrailingRoPE, rope_at, rotate, rotate_pairs
@@ -146,9 +146,10 @@ class CompressedIndexer(nn.Module):
             ]
         b, length, _ = x.shape
         if (
-            index_decode.ENABLED
+            fused.enabled()
             and b == 1
-            and length <= index_decode.MAX_ROWS
+            and length <= fused.MAX_ROWS
+            and index_decode.supports(self)
             and cache is not None
             and positions is None
             and getattr(cache, "left_padding", None) is None
@@ -509,9 +510,11 @@ class Engram(nn.Module):
             dtype
         )
         x = x.reshape(*x.shape[:2], -1)
-        fused = self._fused_parts() if x.shape[1] <= _FUSED_ROWS and not exact.block(x) else None
-        if fused is not None:
-            weight, scales_q, biases_q, bias, (bits, group, mode), key_w, query_w, scales = fused
+        parts = None
+        if x.shape[1] <= _FUSED_ROWS and not exact.block(x):
+            parts = self._fused_parts()
+        if parts is not None:
+            weight, scales_q, biases_q, bias, (bits, group, mode), key_w, query_w, scales = parts
             proj = mx.quantized_matmul(
                 x, weight, scales=scales_q, biases=biases_q, transpose=True,
                 group_size=group, bits=bits, mode=mode,

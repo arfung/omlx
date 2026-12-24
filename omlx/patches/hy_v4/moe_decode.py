@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prototype: fused kernels for the tail of a one-token decode sublayer.
+"""Fused kernels for the tail of a one-token decode sublayer.
 
 ``weighted_sum`` reduces the routed experts' outputs with the router
 weights in fp32. ``tail`` adds an optional second branch, applies the
@@ -9,13 +9,10 @@ follow the MLX path (bf16 add, bf16 normalized value, bf16 gain product,
 fp32 stream update) except for reduction order.
 """
 
-import os
 from functools import cache
 
 import mlx.core as mx
 import mlx.nn as nn
-
-ENABLED = os.environ.get("HY4_FUSED_MOE", "0") == "1"
 
 _WSUM = r"""
     const uint d = thread_position_in_grid.x;
@@ -88,11 +85,6 @@ def _tail_kernel(d: int, hc: int, has_b: bool, eps: float):
 @mx.compile
 def silu_mul(gate: mx.array, up: mx.array) -> mx.array:
     return nn.silu(gate) * up
-
-
-@mx.compile
-def gate_mul(values: mx.array, gate_logits: mx.array) -> mx.array:
-    return values * mx.sigmoid(gate_logits)
 
 
 def weighted_sum(values: mx.array, weights: mx.array) -> mx.array:

@@ -10,7 +10,6 @@ at load time, as in mlx-lm's DeepSeek-V3.2.
 from __future__ import annotations
 
 import functools
-import os
 from typing import Any
 
 import mlx.core as mx
@@ -24,12 +23,21 @@ from ...oqh.modules import exact_rows as oqh_exact_rows
 from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
-from . import exact, indexing, mla_decode, moe_decode, router_topk, verify_dispatch
+from . import (
+    exact,
+    fused,
+    indexing,
+    mla_decode,
+    moe_decode,
+    router_topk,
+    verify_dispatch,
+)
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
 from .rope import TrailingRoPE, rotate
 from .verify_moe import routed_experts
+from .verify_moe import supports as expert_kernels_support
 from .verify_sparse import attend as attend_sparse_verify
 
 _ROW_CHUNK = 256
@@ -72,44 +80,6 @@ def _cache_length(cache) -> int | None:
     if hasattr(cache, "left_padding"):
         return int(cache._idx)
     return int(cache.offset)
-
-
-_FUSED_QMM = os.environ.get("HY4_FUSED_QMM", "0") == "1"
-
-
-def _shared_input_qmm(owner, slot, mods, x):
-    """Prototype: one quantized matmul for projections that share input ``x``.
-
-    Each output column is computed exactly as by its own module. Returns the
-    per-module outputs, or None when the modules can't be concatenated.
-    """
-    source = tuple(m.get(k) for m in mods for k in ("weight", "scales", "biases", "bias"))
-    cached = owner.__dict__.get(slot)
-    if cached is None or len(cached[0]) != len(source) or any(
-        a is not b for a, b in zip(cached[0], source)
-    ):
-        parts = None
-        keys = {(getattr(m, "bits", None), getattr(m, "group_size", None), getattr(m, "mode", "affine")) for m in mods}
-        if (
-            all(type(m) is nn.QuantizedLinear and "bias" not in m and "biases" in m for m in mods)
-            and len(keys) == 1
-        ):
-            bits, group, mode = next(iter(keys))
-            cat = [mx.concatenate([m[k] for m in mods], axis=0) for k in ("weight", "scales", "biases")]
-            mx.eval(cat)
-            widths = [m["scales"].shape[0] for m in mods]
-            cuts = [sum(widths[: i + 1]) for i in range(len(widths) - 1)]
-            parts = (*cat, bits, group, mode, cuts)
-        cached = (source, parts)
-        object.__setattr__(owner, slot, cached)
-    parts = cached[1]
-    if parts is None:
-        return None
-    w, sc, bi, bits, group, mode, cuts = parts
-    out = mx.quantized_matmul(
-        x, w, scales=sc, biases=bi, transpose=True, group_size=group, bits=bits, mode=mode
-    )
-    return mx.split(out, cuts, axis=-1)
 
 
 def masked_min(dtype) -> mx.array:
@@ -340,10 +310,11 @@ class Router(nn.Module):
         """Whether ``x`` routes on the fused kernels (experts in id order)."""
         weight = self.weight
         return (
-            router_topk.ENABLED
+            fused.enabled()
             and self._n_group == 1
             and not exact.block(x)
             and x.ndim == 2
+            and x.shape[0] <= fused.MAX_ROWS
             and x.dtype == weight.dtype == mx.bfloat16
             and weight.shape[0] in (256, 512, 1024)
             and weight.shape[1] % 32 == 0
@@ -414,16 +385,7 @@ class MoE(nn.Module):
         x = x.reshape(-1, shape[-1])
         inds, weights = self.gate(x)
         routed = x
-        shared = None
-        if _FUSED_QMM and x.shape[0] == 1 and "routed_expert_down_proj" in self:
-            se = self.shared_experts
-            fused = _shared_input_qmm(
-                self, "_fused_in", (self.routed_expert_down_proj, se.gate_proj, se.up_proj), x
-            )
-            if fused is not None:
-                routed, sg, su = fused
-                shared = exact.linear(se.down_proj, nn.silu(sg) * su)
-        if shared is None and "routed_expert_down_proj" in self:
+        if "routed_expert_down_proj" in self:
             routed = exact.linear(self.routed_expert_down_proj, x)
         if exact.block(x):
             y = self._exact_experts(routed, inds, weights)
@@ -441,7 +403,7 @@ class MoE(nn.Module):
                 y = (y * weights[..., None].astype(y.dtype)).sum(axis=-2)
         if "routed_expert_up_proj" in self:
             y = exact.linear(self.routed_expert_up_proj, y)
-        y = y + (self.shared_experts(x) if shared is None else shared)
+        y = y + self.shared_experts(x)
         if "combine_output_norm" in self:
             y = self.combine_output_norm(y)
         return y.reshape(shape)
@@ -457,11 +419,15 @@ class MoE(nn.Module):
         if (
             flat.shape[0] != 1
             or exact.block(x)
+            or hasattr(self.switch_mlp, "oqh_experts")
             or x.dtype != mx.bfloat16
             or "routed_expert_down_proj" not in self
             or "combine_output_norm" not in self
             or type(activation) is not ClampedSwiGLU
             or activation.limit is None
+            or not expert_kernels_support(
+                self.switch_mlp, 1, self.gate._top_k, x.dtype
+            )
         ):
             return None
         in_order = self.gate.fused_ready(flat)
@@ -720,23 +686,16 @@ class Attention(nn.Module):
 
     def _project_inputs(self, x):
         b, length, _ = x.shape
-        fused = None
-        if _FUSED_QMM and x.shape[:2] == (1, 1):
-            fused = _shared_input_qmm(
-                self, "_fused_in", (self.linear_gate, self.q_a_proj, self.kv_a_proj_with_mqa), x
-            )
-        if fused is not None:
-            g_lin, qa_lin, kv_lin = fused
-        else:
-            g_lin = exact.linear(self.linear_gate, x)
-            qa_lin = exact.linear(self.q_a_proj, x)
-            kv_lin = exact.linear(self.kv_a_proj_with_mqa, x)
-        gate = mx.sigmoid(g_lin).reshape(b, length, self.num_heads, self.v_head_dim)
-        qr = self.q_a_layernorm(qa_lin)
+        gate = mx.sigmoid(exact.linear(self.linear_gate, x)).reshape(
+            b, length, self.num_heads, self.v_head_dim
+        )
+        qr = self.q_a_layernorm(exact.linear(self.q_a_proj, x))
         q = exact.linear(self.q_b_proj, qr)
         q = q.reshape(b, length, self.num_heads, -1).swapaxes(1, 2)
         q_nope, q_pe = mx.split(q, [self.nope], axis=-1)
-        latent, k_pe = mx.split(kv_lin, [self.rank], axis=-1)
+        latent, k_pe = mx.split(
+            exact.linear(self.kv_a_proj_with_mqa, x), [self.rank], axis=-1
+        )
         latent = self.kv_a_layernorm(latent)[:, None]
         k_pe = k_pe.reshape(b, 1, length, self.rope_dim)
         return gate, qr, q_nope, q_pe, latent, k_pe
@@ -855,7 +814,7 @@ class Attention(nn.Module):
         return mx.concatenate(rows, axis=2)
 
     def _decode(self, q_nope, q_pe, latent, k_pe, topk, mask, sinks):
-        if mla_decode.ENABLED and (topk is None or topk.shape[:3] == (1, 1, 1)):
+        if fused.enabled() and (topk is None or topk.shape[:3] == (1, 1, 1)):
             q_latent = self.embed_q(q_nope)
             if mla_decode.eligible(q_latent, q_pe, latent, k_pe, mask):
                 out = mla_decode.attend(

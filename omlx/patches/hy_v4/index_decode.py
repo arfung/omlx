@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prototype: fused selection for Hy4 Flash's compressed indexer.
+"""Fused selection for Hy4 Flash's compressed indexer.
 
 Serves one sequence with one to a few new rows (decode and draft verify).
 
@@ -11,22 +11,14 @@ and picks the ``keep`` best visible groups; it writes the token slots of
 those groups plus the row's own group. Unused picks point past the cache, as
 on the MLX path.
 
-Selected groups come out by rank (small caches) or in group order (large
-ones); the MLX path's order follows argpartition. Attention treats the slots
-as a set.
+Selected groups come out in group order; the MLX path's order follows
+argpartition. Attention treats the slots as a set.
 """
 
-import os
 from functools import cache
 
 import mlx.core as mx
-
-ENABLED = os.environ.get("HY4_FUSED_INDEX", "0") == "1"
-MAX_ROWS = 8
-
-# Up to this many groups every group ranks itself against all the others in
-# one barrier-free pass; its rank is also its output position.
-RANK_MAX_GROUPS = int(os.environ.get("HY4_INDEX_RANK_MAX", "0"))
+import mlx.nn as nn
 
 _ENCODE = r"""
     // grid (DIM, ROWS, 1), threadgroup (DIM, 1, 1): one new slot per threadgroup
@@ -138,25 +130,6 @@ _FILL = r"""
         for (int r = 0; r < RATIO; ++r) dst[FILL_INDEX * uint(RATIO) + uint(r)] = own * RATIO + r;
     }
 """
-
-_RANK = (
-    _ROW_META.replace("ROW_INDEX", "thread_position_in_grid.y")
-    + r"""
-    const uint i = thread_position_in_grid.x;
-    if (i < visible) {
-        const uint ki = sort_key(scores[sc0 + i]);
-        uint rank = 0u;
-        for (uint j = 0u; j < visible; ++j) {
-            const uint kj = sort_key(scores[sc0 + j]);
-            rank += (kj > ki || (kj == ki && j < i)) ? 1u : 0u;
-        }
-        if (rank < k) {
-            for (uint r = 0u; r < uint(RATIO); ++r) dst[rank * uint(RATIO) + r] = int(i * uint(RATIO) + r);
-        }
-    }
-"""
-    + _FILL.replace("FILL_INDEX", "i")
-)
 
 # Radix select, RADIX_BITS bits a pass, one threadgroup of NT threads per row.
 _SELECT = (
@@ -284,17 +257,6 @@ def _scores_kernel(heads: int, dim: int, ratio: int, rows: int, scale: float):
 
 
 @cache
-def _rank_kernel(keep: int, ratio: int):
-    return mx.fast.metal_kernel(
-        name=f"hy4_index_rank_k{keep}",
-        input_names=["scores", "meta"],
-        output_names=["out"],
-        header=_consts(KEEP=keep, RATIO=ratio) + _KEY,
-        source=_RANK,
-    )
-
-
-@cache
 def _select_kernel(keep: int, ratio: int, radix_bits: int):
     return mx.fast.metal_kernel(
         name=f"hy4_index_select_k{keep}_b{radix_bits}",
@@ -311,6 +273,21 @@ def _freqs(dims: int, base: float) -> mx.array:
     freqs = base ** (-mx.arange(0, dims, 2, dtype=mx.float32) / dims)
     mx.eval(freqs)
     return freqs
+
+
+def supports(indexer) -> bool:
+    """Whether the kernels fit this indexer's shapes and float pooling weights."""
+    dim = indexer.head_dim
+    return (
+        dim % 32 == 0
+        and dim <= 1024
+        and indexer.n_heads <= 64
+        and indexer.ratio <= 8
+        and indexer.rope_dims % 2 == 0
+        and indexer.rope_dims <= dim
+        and type(indexer.key_value_projection) is nn.Linear
+        and type(indexer.key_gate_projection) is nn.Linear
+    )
 
 
 def closes_group(start: int, rows: int, ratio: int) -> bool:
@@ -368,16 +345,6 @@ def select(q, w, pooled, start: int, ratio: int, keep: int, scale: float):
         output_dtypes=[mx.float32],
     )
     shape = (1, 1, rows, (keep + 1) * ratio)
-    if count <= RANK_MAX_GROUPS:
-        n = max(count, keep + 1)
-        (out,) = _rank_kernel(keep, ratio)(
-            inputs=[scores, meta],
-            grid=(-(-n // threads) * threads, rows, 1),
-            threadgroup=(threads, 1, 1),
-            output_shapes=[shape],
-            output_dtypes=[mx.int32],
-        )
-        return out
     (out,) = _select_kernel(keep, ratio, 4)(
         inputs=[scores, meta],
         grid=(256, rows, 1),

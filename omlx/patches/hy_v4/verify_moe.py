@@ -234,46 +234,60 @@ def _routed_oqh_experts(switch, routed, indices, limit):
     return values.reshape(*indices.shape, down.output_dims)
 
 
-def routed_experts(switch, routed, indices, scores, limit, in_order=False):
-    """Preserve router slot order and the stock expert reduction."""
-    if hasattr(switch, "oqh_experts"):
-        return _routed_oqh_experts(switch, routed, indices, limit)
+def supports(switch, rows: int, top: int, dtype) -> bool:
+    """Whether ``routed_experts`` serves ``rows`` rows of ``top`` routes each on
+    this affine switch."""
     if (
         type(switch) is not SwitchGLU
         or switch.training
-        or routed.shape[-1] != 1536
-        or indices.shape != (routed.shape[0], 16)
+        or top != 16
         or "gate_up_proj" in switch
         or "oqh_experts" in switch
-        or routed.dtype not in (mx.bfloat16, mx.float16)
+        or dtype not in (mx.bfloat16, mx.float16)
     ):
-        return None
+        return False
     projections = switch.projections()
     if not all(
         type(proj) is QuantizedSwitchLinear
         and proj.bits in (3, 4, 5, 6, 8)
         and proj.group_size in (32, 64, 128)
         and proj.input_dims == proj.output_dims == 1536
-        and proj._has_affine_metadata_dtype(routed.dtype)
+        and proj._has_affine_metadata_dtype(dtype)
         and "bias" not in proj
         and "global_scale" not in proj
         for proj in projections
     ):
-        return None
-    gate, up, down = switch.gate_proj, switch.up_proj, switch.down_proj
+        return False
+    gate, up = switch.gate_proj, switch.up_proj
     if (gate.bits, gate.group_size, gate.weight.shape) != (
         up.bits,
         up.group_size,
         up.weight.shape,
     ):
-        return None
-
-    do_sort = indices.size >= _sort_threshold(*projections)
+        return False
+    routes = rows * top
     # MLX 0.32.4 GatherQMM::eval_gpu switches sorted one-row gathers to a
     # matrix kernel at four routes per expert bank entry. Its rounding is
     # different from the GEMV arithmetic reproduced below.
-    if do_sort and any(indices.size >= 4 * proj.num_experts for proj in projections):
+    return not (
+        routes >= _sort_threshold(*projections)
+        and any(routes >= 4 * proj.num_experts for proj in projections)
+    )
+
+
+def routed_experts(switch, routed, indices, scores, limit, in_order=False):
+    """Preserve router slot order and the stock expert reduction."""
+    if hasattr(switch, "oqh_experts"):
+        return _routed_oqh_experts(switch, routed, indices, limit)
+    if (
+        routed.shape[-1] != 1536
+        or indices.ndim != 2
+        or indices.shape[0] != routed.shape[0]
+        or not supports(switch, routed.shape[0], indices.shape[1], routed.dtype)
+    ):
         return None
+    gate, up, down = switch.gate_proj, switch.up_proj, switch.down_proj
+    do_sort = indices.size >= _sort_threshold(*switch.projections())
 
     rhs = indices.astype(mx.uint32).reshape(-1)
     # One row whose experts already ascend is its own pair order.

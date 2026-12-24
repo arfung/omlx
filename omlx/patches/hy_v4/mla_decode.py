@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prototype: fused one-token MLA decode attention for Hy4 Flash.
+"""Fused one-token MLA decode attention for Hy4 Flash.
 
 One kernel pass reads the latent and rope-key rows a token attends to
 (the indexer's selected slots on sparse layers, every row on sliding
@@ -17,17 +17,16 @@ Arithmetic is fp32 throughout, so results differ from the unfused path's
 bf16 intermediates by rounding.
 """
 
-import os
 from functools import cache
 
 import mlx.core as mx
 
-ENABLED = os.environ.get("HY4_FUSED_MLA", "0") == "1"
-
 LATENT = 512
 ROPE = 64
-ROWS_PER_TILE = int(os.environ.get("HY4_MLA_TILE", "16"))
-TARGET_GROUPS = int(os.environ.get("HY4_MLA_GROUPS", "32"))
+# Rows a threadgroup loads into its shared tile per step, and the number of
+# threadgroups a call aims for (more make the partial sums larger).
+ROWS_PER_TILE = 16
+TARGET_GROUPS = 32
 
 _PARTIAL = r"""
     // grid: (32 * 32, SPLITS, HEAD_BLOCKS); one simdgroup per head of the block
@@ -185,6 +184,10 @@ def eligible(q_latent, q_pe, latent, k_pe, mask) -> bool:
     )
 
 
+def _i32(value: int) -> mx.array:
+    return mx.array([value], dtype=mx.int32)
+
+
 def attend(q_latent, q_pe, latent, k_pe, topk, sinks, scale):
     """[1, H, 1, 512] attention output over the latent rows (before unembed)."""
     total = latent.shape[2]
@@ -202,21 +205,20 @@ def attend(q_latent, q_pe, latent, k_pe, topk, sinks, scale):
     per_group = max(ROWS_PER_TILE, -(-rows // max(1, TARGET_GROUPS // blocks)))
     per_group = -(-per_group // ROWS_PER_TILE) * ROWS_PER_TILE
     splits = -(-rows // per_group)
-    i32 = lambda v: mx.array([v], dtype=mx.int32)
     part_acc, part_m, part_l = _partial_kernel(topk is not None)(
         inputs=[
             q_latent, q_pe, latent, k_pe, index,
-            i32(rows), i32(total), i32(per_group), i32(heads),
+            _i32(rows), _i32(total), _i32(per_group), _i32(heads),
             mx.array([scale], dtype=mx.float32),
         ],
-        template=[("TILE_T", q_latent.dtype if ROWS_PER_TILE > 8 else mx.float32)],
+        template=[("TILE_T", q_latent.dtype)],
         grid=(32 * 32, splits, blocks),
         threadgroup=(32 * 32, 1, 1),
         output_shapes=[(splits, heads, LATENT), (splits, heads), (splits, heads)],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
     (out,) = _merge_kernel()(
-        inputs=[part_acc, part_m, part_l, sinks, i32(splits), i32(heads)],
+        inputs=[part_acc, part_m, part_l, sinks, _i32(splits), _i32(heads)],
         template=[("T", q_latent.dtype)],
         grid=(LATENT, heads, 1),
         threadgroup=(LATENT, 1, 1),

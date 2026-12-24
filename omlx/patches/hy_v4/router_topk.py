@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prototype: the router's post-matmul chain in one kernel.
+"""The router's logits and its post-matmul chain as two kernels.
 
 sigmoid -> + correction bias -> top-k (bitonic sort in threadgroup memory)
 -> gather the unbiased scores -> normalize -> scale. One threadgroup of
@@ -9,12 +9,9 @@ routed-expert kernels want. ``logits`` reads the bf16 router weight directly
 instead of an fp32 copy.
 """
 
-import os
 from functools import cache
 
 import mlx.core as mx
-
-ENABLED = os.environ.get("HY4_FUSED_ROUTER", "0") == "1"
 
 _SOURCE = r"""
     threadgroup float key[E];
