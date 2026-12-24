@@ -455,6 +455,8 @@ def _decode_logits(lm, cache, tokens):
         ("flash", None, True),
         ("flash", 4, False),
         ("flash", 3, True),
+        ("flash", 6, True),
+        ("flash", 8, False),
         ("flash", "mxfp8", False),
     ],
 )
@@ -1413,3 +1415,75 @@ def test_flash_history_restored_without_positions_still_serves_text():
         np.array(lm(mx.array([[int(t)]]), cache=cache).logits)[0, 0] for t in ids[24:]
     ]
     np.testing.assert_allclose(np.stack(steps), expected[24:], atol=2e-4)
+
+
+def _random_params(module, seed):
+    rng = np.random.default_rng(seed)
+    params = [
+        (k, mx.array(rng.standard_normal(v.shape).astype(np.float32) * 0.2).astype(v.dtype))
+        for k, v in tree_flatten(module.parameters())
+        if mx.issubdtype(v.dtype, mx.floating)
+    ]
+    module.update(tree_unflatten(params))
+
+
+@pytest.mark.parametrize("rows", [1, 5])
+def test_flash_engram_fused_projection_matches_separate(monkeypatch, rows):
+    from omlx.patches.hy_v4 import flash
+
+    config = _flash_config()
+    engram = Engram(ModelConfig.from_dict(config).text_config, layer_id=2)
+    _random_params(engram, 0)
+    engram.set_dtype(mx.bfloat16)
+    nn.quantize(
+        engram, group_size=32, bits=8,
+        class_predicate=lambda _, m: isinstance(m, nn.Linear),
+    )
+    hc, d = engram.hc_mult, engram.hidden_size
+    rng = np.random.default_rng(1)
+    streams = mx.array(rng.standard_normal((2, rows, hc, d)), dtype=mx.bfloat16)
+    ngrams = mx.array(rng.integers(0, 4000, (2, rows, engram.max_order)), dtype=mx.int32)
+    keep = mx.array(rng.random((2, rows)) > 0.2)
+
+    fused = engram(streams, ngrams, keep)
+    assert engram._fused_parts() is not None
+    fused_rows = engram.hash_rows(ngrams)
+    monkeypatch.setattr(flash, "_FUSED_ROWS", 0)
+    np.testing.assert_array_equal(np.array(engram.hash_rows(ngrams)), np.array(fused_rows))
+    separate = engram(streams, ngrams, keep)
+    np.testing.assert_array_equal(
+        np.array(fused.astype(mx.float32)), np.array(separate.astype(mx.float32))
+    )
+
+    # Swapped weights rebuild the fused projection.
+    monkeypatch.setattr(flash, "_FUSED_ROWS", 8)
+    engram.value_proj.bias = engram.value_proj.bias + 1
+    np.testing.assert_array_equal(
+        np.array(engram(streams, ngrams, keep).astype(mx.float32)),
+        np.array(_engram_eager(monkeypatch, flash, engram, streams, ngrams, keep)),
+    )
+
+
+def _engram_eager(monkeypatch, flash, engram, streams, ngrams, keep):
+    with monkeypatch.context() as m:
+        m.setattr(flash, "_FUSED_ROWS", 0)
+        return engram(streams, ngrams, keep).astype(mx.float32)
+
+
+def test_router_caches_fp32_weight_per_loaded_weight():
+    from omlx.patches.hy_v4.layers import Router
+
+    args = ModelConfig.from_dict(_flash_config()).text_config
+    router = Router(args)
+    rng = np.random.default_rng(2)
+    x = mx.array(rng.standard_normal((1, 3, args.hidden_size)), dtype=mx.bfloat16)
+    for seed in (3, 4):
+        router.weight = mx.array(
+            np.random.default_rng(seed).standard_normal(router.weight.shape), dtype=mx.bfloat16
+        )
+        got = router(x)
+        object.__setattr__(router, "_weight_t_cache", None)
+        want = router(x)
+        for a, b in zip(got, want):
+            np.testing.assert_array_equal(np.array(a), np.array(b))
+        assert router._weight_t_cache[0] is router.weight

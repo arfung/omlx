@@ -283,8 +283,22 @@ class Router(nn.Module):
         self._norm = args.norm_topk_prob
         self._scale = args.routed_scaling_factor
 
+    def _weight_t(self) -> mx.array:
+        """The fp32 transposed router weight, converted once per loaded weight.
+
+        Converting the bf16 [experts, hidden] weight on every forward costs a
+        full fp32 write and read of it per layer and token.
+        """
+        weight = self.weight
+        cached = self.__dict__.get("_weight_t_cache")
+        if cached is None or cached[0] is not weight:
+            converted = mx.contiguous(weight.astype(mx.float32).T)
+            cached = (weight, converted)
+            object.__setattr__(self, "_weight_t_cache", cached)
+        return cached[1]
+
     def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
-        weight_t = self.weight.astype(mx.float32).T
+        weight_t = self._weight_t()
         if exact.block(x):
             logits = exact.rowwise(lambda r: r.astype(mx.float32) @ weight_t, x)
         else:

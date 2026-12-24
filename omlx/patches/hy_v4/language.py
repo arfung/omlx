@@ -71,11 +71,16 @@ class DecoderLayer(nn.Module):
             return False
         projs = switch.projections()
         if type(switch) is SwitchGLU:
+            # 4-bit group-64 experts take the fused routed-expert kernel; 5-,
+            # 6- and 8-bit affine experts keep MLX's gather kernels inside the
+            # same compiled graphs (bit-identical to the eager path).
             return all(
                 type(proj) is QuantizedSwitchLinear
                 and proj.mode == "affine"
-                and proj.bits == 4
-                and proj.group_size == 64
+                and (
+                    (proj.bits == 4 and proj.group_size == 64)
+                    or (proj.bits in (5, 6, 8) and proj.group_size in (32, 64, 128))
+                )
                 for proj in projs
             )
         return (

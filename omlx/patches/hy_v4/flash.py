@@ -270,6 +270,47 @@ def _rms(x: mx.array, weight: mx.array | None) -> mx.array:
     return mx.fast.rms_norm(x.astype(mx.float32), w, _ENGRAM_EPS).astype(x.dtype)
 
 
+# Decode and draft-verify blocks run the Engram gate and hash math compiled:
+# the same operations in the same dtypes, in a few fused kernels instead of
+# dozens. Longer inputs (prefill) keep the eager path, so their varying
+# lengths never trigger recompiles.
+_FUSED_ROWS = 8
+
+
+@mx.compile
+def _engram_combine(proj, streams, keep, key_w, query_w, gamma, scales):
+    """Engram output from the fused projections ``proj`` [B, L, hc + 1, d]."""
+    dtype = streams.dtype
+    gates = []
+    for i in range(key_w.shape[0]):
+        key = _rms(proj[:, :, i], key_w[i])
+        query = _rms(streams[:, :, i], query_w[i])
+        # Round each gate intermediate to the activation dtype, as in PyTorch.
+        dot = (key * query).astype(mx.float32).sum(axis=-1).astype(dtype)
+        dot = (dot.astype(mx.float32) * streams.shape[-1] ** -0.5).astype(dtype)
+        dot = mx.sqrt(mx.maximum(mx.abs(dot), 1e-6)) * mx.sign(dot)
+        gates.append(mx.sigmoid(dot.astype(mx.float32)).astype(dtype))
+    gates = mx.stack(gates, axis=2)[..., None]
+    main = gamma * _rms(proj[:, :, -1], None)
+    main = main.astype(dtype)[:, :, None, :]
+    out = gates * main + scales.astype(dtype) * main
+    return mx.where(keep[:, :, None, None], out, mx.zeros_like(out))
+
+
+@partial(mx.compile, shapeless=False)
+def _engram_mix(compressed, multipliers, moduli, offsets, max_order, heads):
+    """Hashed table rows from the compressed n-gram ids (see ``hash_rows``)."""
+    mixed = compressed.astype(mx.int64) * multipliers
+    parts = []
+    for order in range(2, max_order + 1):
+        mix = mixed[..., 0]
+        for j in range(1, order):
+            mix = mx.bitwise_xor(mix, mixed[..., j])
+        lo = (order - 2) * heads
+        parts.append(mix[..., None] % moduli[lo : lo + heads])
+    return (mx.concatenate(parts, axis=-1) + offsets).astype(mx.int32)
+
+
 class _Norm(nn.Module):
     def __init__(self, width: int):
         super().__init__()
@@ -340,6 +381,46 @@ class Engram(nn.Module):
             self._multipliers_source = table
         return self._multipliers
 
+    def _fused_parts(self):
+        """The key and value projections as one quantized matmul, or None.
+
+        Concatenated along the output axis, each output column is computed as
+        before, so the result is bit-identical to the separate projections.
+        Rebuilt whenever any of the source arrays is replaced.
+        """
+        mods = [*self.key_projs, self.value_proj]
+        source = tuple(
+            m.get(key) for m in mods for key in ("weight", "scales", "biases", "bias")
+        ) + tuple(
+            n.weight for n in (*self.norm_key, *self.norm_query)
+        ) + tuple(self.unified_per_hc_scales)
+        cached = self.__dict__.get("_fused_cache")
+        if cached is not None and len(cached[0]) == len(source) and all(
+            a is b for a, b in zip(cached[0], source)
+        ):
+            return cached[1]
+        parts = None
+        if all(isinstance(m, nn.QuantizedLinear) for m in mods) and len(
+            {(m.bits, m.group_size, getattr(m, "mode", "affine")) for m in mods}
+        ) == 1 and all(("biases" in m) == ("biases" in mods[0]) for m in mods) and all(
+            ("bias" in m) == ("bias" in mods[0]) for m in mods
+        ):
+            first = mods[0]
+            cat = lambda key: mx.concatenate([m[key] for m in mods], axis=0)
+            parts = (
+                cat("weight"),
+                cat("scales"),
+                cat("biases") if "biases" in first else None,
+                cat("bias") if "bias" in first else None,
+                (first.bits, first.group_size, getattr(first, "mode", "affine")),
+                mx.stack([n.weight for n in self.norm_key]),
+                mx.stack([n.weight for n in self.norm_query]),
+                mx.stack(self.unified_per_hc_scales),
+            )
+            mx.eval([p for p in parts if isinstance(p, mx.array)])
+        object.__setattr__(self, "_fused_cache", (source, parts))
+        return parts
+
     def hash_rows(self, ngrams: mx.array) -> mx.array:
         """[B, L, max_order] token ids -> [B, L, heads] table rows."""
         table = self.lookup_table
@@ -347,6 +428,15 @@ class Engram(nn.Module):
         ids = ngrams.astype(mx.int32)
         compressed = table[mx.minimum(ids, size - 1)]
         compressed = mx.where(ids < size, compressed, table[self.pad_id])
+        if ngrams.shape[1] <= _FUSED_ROWS:
+            return _engram_mix(
+                compressed,
+                self.multipliers(),
+                self._moduli,
+                self._offsets,
+                self.max_order,
+                self.heads_per_order,
+            )
         mixed = compressed.astype(mx.int64) * self.multipliers()
         heads = []
         for order in range(2, self.max_order + 1):
@@ -383,6 +473,19 @@ class Engram(nn.Module):
             dtype
         )
         x = x.reshape(*x.shape[:2], -1)
+        fused = self._fused_parts() if x.shape[1] <= _FUSED_ROWS and not exact.block(x) else None
+        if fused is not None:
+            weight, scales_q, biases_q, bias, (bits, group, mode), key_w, query_w, scales = fused
+            proj = mx.quantized_matmul(
+                x, weight, scales=scales_q, biases=biases_q, transpose=True,
+                group_size=group, bits=bits, mode=mode,
+            )
+            if bias is not None:
+                proj = proj + bias
+            proj = proj.reshape(*proj.shape[:2], self.hc_mult + 1, self.hidden_size)
+            return _engram_combine(
+                proj, streams, keep, key_w, query_w, self.unified_pre_gamma, scales
+            )
         gates = []
         for i in range(self.hc_mult):
             key = _rms(exact.linear(self.key_projs[i], x), self.norm_key[i].weight)
