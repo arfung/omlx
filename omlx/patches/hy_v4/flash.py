@@ -10,7 +10,7 @@ import mlx.nn as nn
 import numpy as np
 
 from ..deepseek_v41.storage import DiskEngramEmbedding
-from . import exact, indexing, verify_dispatch
+from . import exact, index_decode, indexing, verify_dispatch
 from .config import TextConfig
 from .engram_ssd import open_embedding
 from .rope import TrailingRoPE, rope_at, rotate, rotate_pairs
@@ -145,6 +145,16 @@ class CompressedIndexer(nn.Module):
                 for i in range(x.shape[1])
             ]
         b, length, _ = x.shape
+        if (
+            index_decode.ENABLED
+            and b == 1
+            and length <= index_decode.MAX_ROWS
+            and cache is not None
+            and positions is None
+            and getattr(cache, "left_padding", None) is None
+            and x.dtype == mx.bfloat16
+        ):
+            return self._rows_fused(x, qr, cache)
         start, left = cache_layout(cache, b)
         slots = start + mx.arange(length)[None] - left[:, None]
         tokens = self.token_key_norm(self.token_key_projection(x)).astype(x.dtype)
@@ -221,6 +231,32 @@ class CompressedIndexer(nn.Module):
             out.append((picks[..., None] + expand).flatten(-2))
         indices = out[0] if len(out) == 1 else mx.concatenate(out, axis=1)
         return indices[:, None].astype(mx.int32)
+
+    def _rows_fused(self, x, qr, cache):
+        """Selections of one to a few new rows on the fused kernels (text,
+        one sequence)."""
+        length = x.shape[1]
+        start = int(cache_layout(cache, 1)[0])
+        r = self.ratio
+        tokens = self.token_key_norm(self.token_key_projection(x)).astype(x.dtype)
+        if index_decode.closes_group(start, length, r):
+            pooled = index_decode.encode(self, tokens, cache.keys, start)
+        else:
+            # Only a slot that closes a group has a pooled key.
+            pooled = self.__dict__.get("_zero_keys")
+            if pooled is None or pooled.shape[1] != length or pooled.dtype != tokens.dtype:
+                pooled = mx.zeros((1, length, self.head_dim), dtype=tokens.dtype)
+                mx.eval(pooled)
+                object.__setattr__(self, "_zero_keys", pooled)
+        _, pooled = cache.update_and_fetch(tokens[:, None], pooled[:, None])
+        if start + length <= self.topk:
+            return None
+        q = self.query_projection(qr).reshape(1, length, self.n_heads, self.head_dim)
+        q = rotate(self.rope, q.swapaxes(1, 2), start, None)
+        w = self.head_weight_projection(x)
+        return index_decode.select(
+            q, w, pooled[:, 0], start, r, self.group_topk - 1, self._weight_scale
+        )
 
     def _native_select(self, q, groups, w, own, valid, keep):
         """(groups [B, L, keep], usable mask) on the sparse_index kernels.

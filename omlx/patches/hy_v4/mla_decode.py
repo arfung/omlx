@@ -26,14 +26,15 @@ ENABLED = os.environ.get("HY4_FUSED_MLA", "0") == "1"
 
 LATENT = 512
 ROPE = 64
-ROWS_PER_TILE = 8
+ROWS_PER_TILE = int(os.environ.get("HY4_MLA_TILE", "16"))
+TARGET_GROUPS = int(os.environ.get("HY4_MLA_GROUPS", "32"))
 
 _PARTIAL = r"""
     // grid: (32 * 32, SPLITS, HEAD_BLOCKS); one simdgroup per head of the block
     constexpr int LD = LATENT / 32;
     constexpr int RD = ROPE / 32;
     constexpr int W = LATENT + ROPE;
-    threadgroup float tile[ROWS_PER_TILE][LATENT + ROPE];
+    threadgroup TILE_T tile[ROWS_PER_TILE][LATENT + ROPE];
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
@@ -68,14 +69,14 @@ _PARTIAL = r"""
                                      : float(k_pe[size_t(row) * ROPE + (c - LATENT)]);
                 }
             }
-            tile[r][c] = v;
+            tile[r][c] = TILE_T(v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float s[ROWS_PER_TILE];
         for (int r = 0; r < ROWS_PER_TILE; ++r) {
             float part = 0.0f;
-            for (int j = 0; j < LD; ++j) part += q[j] * tile[r][lane + 32 * j];
-            for (int j = 0; j < RD; ++j) part += qp[j] * tile[r][LATENT + lane + 32 * j];
+            for (int j = 0; j < LD; ++j) part += q[j] * float(tile[r][lane + 32 * j]);
+            for (int j = 0; j < RD; ++j) part += qp[j] * float(tile[r][LATENT + lane + 32 * j]);
             s[r] = part;
         }
         float m_new = m;
@@ -97,7 +98,7 @@ _PARTIAL = r"""
         for (int r = 0; r < ROWS_PER_TILE; ++r) {
             const float p = metal::precise::exp(s[r] - m_new);
             l += p;
-            for (int j = 0; j < LD; ++j) acc[j] += p * tile[r][lane + 32 * j];
+            for (int j = 0; j < LD; ++j) acc[j] += p * float(tile[r][lane + 32 * j]);
         }
         m = m_new;
     }
@@ -117,7 +118,7 @@ _MERGE = r"""
     const int head = int(thread_position_in_grid.y);
     const int splits = int(n_splits[0]);
     const int HEADS = int(n_heads[0]);
-    const float sink = float(sinks[head]);
+    const float sink = float(T(sinks[head]));  // rounded as the MLX path casts it
     float mx_ = sink;
     for (int s = 0; s < splits; ++s) mx_ = max(mx_, part_m[s * HEADS + head]);
     float denom = metal::precise::exp(sink - mx_);
@@ -161,6 +162,13 @@ def _merge_kernel():
     )
 
 
+@cache
+def _no_index() -> mx.array:
+    index = mx.zeros((1,), dtype=mx.int32)
+    mx.eval(index)
+    return index
+
+
 def eligible(q_latent, q_pe, latent, k_pe, mask) -> bool:
     return (
         mask is None
@@ -186,12 +194,12 @@ def attend(q_latent, q_pe, latent, k_pe, topk, sinks, scale):
             index = index.astype(mx.int32)
         rows = index.shape[0]
     else:
-        index = mx.zeros((1,), dtype=mx.int32)
+        index = _no_index()
         rows = total
     heads = q_latent.shape[1]
     blocks = heads // 32
     # Aim for about 32 threadgroups; each covers a run of whole tiles.
-    per_group = max(ROWS_PER_TILE, -(-rows // max(1, 32 // blocks)))
+    per_group = max(ROWS_PER_TILE, -(-rows // max(1, TARGET_GROUPS // blocks)))
     per_group = -(-per_group // ROWS_PER_TILE) * ROWS_PER_TILE
     splits = -(-rows // per_group)
     i32 = lambda v: mx.array([v], dtype=mx.int32)
@@ -201,13 +209,14 @@ def attend(q_latent, q_pe, latent, k_pe, topk, sinks, scale):
             i32(rows), i32(total), i32(per_group), i32(heads),
             mx.array([scale], dtype=mx.float32),
         ],
+        template=[("TILE_T", q_latent.dtype if ROWS_PER_TILE > 8 else mx.float32)],
         grid=(32 * 32, splits, blocks),
         threadgroup=(32 * 32, 1, 1),
         output_shapes=[(splits, heads, LATENT), (splits, heads), (splits, heads)],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
     (out,) = _merge_kernel()(
-        inputs=[part_acc, part_m, part_l, sinks.astype(mx.float32), i32(splits), i32(heads)],
+        inputs=[part_acc, part_m, part_l, sinks, i32(splits), i32(heads)],
         template=[("T", q_latent.dtype)],
         grid=(LATENT, heads, 1),
         threadgroup=(LATENT, 1, 1),

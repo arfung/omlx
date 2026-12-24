@@ -3,8 +3,10 @@
 
 sigmoid -> + correction bias -> top-k (bitonic sort in threadgroup memory)
 -> gather the unbiased scores -> normalize -> scale. One threadgroup of
-``experts`` threads per row. Selected experts come out in descending order
-of the biased score, which differs from argpartition's order.
+``experts`` threads per row. Selected experts come out in ascending id
+order (argpartition's order is arbitrary), which is also the pair order the
+routed-expert kernels want. ``logits`` reads the bf16 router weight directly
+instead of an fp32 copy.
 """
 
 import os
@@ -46,13 +48,19 @@ _SOURCE = r"""
         const int e = idx[t];
         const float l = float(logits[row * E + e]);
         picked[t] = 1.0f / (1.0f + metal::precise::exp(-l));
-        inds[row * K + t] = uint(e);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t < K) {
+        // Emit the chosen experts in ascending id order.
+        const int e = idx[t];
         float total = 0.0f;
-        for (int j = 0; j < K; ++j) total += picked[j];
-        weights[row * K + t] = NORM ? picked[t] / (total + 1e-20f) * SCALE : picked[t] * SCALE;
+        uint slot = 0u;
+        for (int j = 0; j < K; ++j) {
+            total += picked[j];
+            slot += (idx[j] < e) ? 1u : 0u;
+        }
+        inds[row * K + slot] = uint(e);
+        weights[row * K + slot] = NORM ? picked[t] / (total + 1e-20f) * SCALE : picked[t] * SCALE;
     }
 """
 
@@ -72,6 +80,46 @@ def _kernel(experts: int, k: int, norm: bool, scale: float):
         header=header,
         source=_SOURCE,
     )
+
+
+_LOGITS = r"""
+    // grid (32, E, ROWS), threadgroup (32, 1, 1): one simdgroup per (expert, row)
+    const uint lane = thread_position_in_threadgroup.x;
+    const uint e = threadgroup_position_in_grid.y;
+    const uint row = threadgroup_position_in_grid.z;
+    const device T* wr = w + size_t(e) * D;
+    const device T* xr = x + size_t(row) * D;
+    float acc = 0.0f;
+    for (int j = int(lane); j < D; j += 32) acc += float(xr[j]) * float(wr[j]);
+    acc = simd_sum(acc);
+    if (lane == 0u) out[size_t(row) * E + e] = acc;
+"""
+
+
+@cache
+def _logits_kernel(experts: int, d: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_router_logits_e{experts}_d{d}",
+        input_names=["x", "w"],
+        output_names=["out"],
+        header=f"constant constexpr int E = {experts};\nconstant constexpr int D = {d};\n",
+        source=_LOGITS,
+    )
+
+
+def logits(x: mx.array, weight: mx.array) -> mx.array:
+    """fp32 router logits [rows, E] of bf16 ``x`` [rows, D] and weight [E, D]."""
+    rows, d = x.shape
+    experts = weight.shape[0]
+    (out,) = _logits_kernel(experts, d)(
+        inputs=[x, weight],
+        template=[("T", x.dtype)],
+        grid=(32, experts, rows),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(rows, experts)],
+        output_dtypes=[mx.float32],
+    )
+    return out
 
 
 def route(logits: mx.array, bias: mx.array, k: int, norm: bool, scale: float):

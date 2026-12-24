@@ -179,6 +179,13 @@ def _gate_up_pair(x, gate, up, rhs, order, top):
     )[0]
 
 
+@cache
+def _identity_order(pairs: int) -> mx.array:
+    order = mx.arange(pairs, dtype=mx.uint32)
+    mx.eval(order)
+    return order
+
+
 def _routed_oqh_experts(switch, routed, indices, limit):
     if (
         not isinstance(switch, SwitchGLU)
@@ -227,7 +234,7 @@ def _routed_oqh_experts(switch, routed, indices, limit):
     return values.reshape(*indices.shape, down.output_dims)
 
 
-def routed_experts(switch, routed, indices, scores, limit):
+def routed_experts(switch, routed, indices, scores, limit, in_order=False):
     """Preserve router slot order and the stock expert reduction."""
     if hasattr(switch, "oqh_experts"):
         return _routed_oqh_experts(switch, routed, indices, limit)
@@ -269,7 +276,12 @@ def routed_experts(switch, routed, indices, scores, limit):
         return None
 
     rhs = indices.astype(mx.uint32).reshape(-1)
-    order = pair_order(rhs)
+    # One row whose experts already ascend is its own pair order.
+    order = (
+        _identity_order(rhs.size)
+        if in_order and indices.shape[0] == 1
+        else pair_order(rhs)
+    )
     hidden = _gate_up(routed, gate, up, rhs, order, indices.shape[-1], limit)
     values = gather_qmv(down, hidden, rhs, 1, order)
     if (

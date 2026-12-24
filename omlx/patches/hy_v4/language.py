@@ -18,7 +18,7 @@ from ..deepseek_v4 import verify_qmv
 from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from ..deepseek_v41.mtp import AcceptanceDepthController
 from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
-from . import exact, verify_dispatch
+from . import exact, moe_decode, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import Engram
@@ -155,10 +155,37 @@ class DecoderLayer(nn.Module):
             )
             return self._verify_tail(values, gate, streams, post), topk
 
-        x, topk = self.self_attn(x, mask, cache, prev_topk, positions)
-        streams = hc_expand(x, streams, post)
+        fused = (
+            moe_decode.ENABLED
+            and x.shape[:2] == (1, 1)
+            and cache is not None
+            and moe_decode.tail_eligible(streams)
+            and not exact.block(x)
+        )
+        attention = self.self_attn
+        if fused and "post_proj_norm" in attention:
+            (values, gate), topk = attention(
+                x, mask, cache, prev_topk, positions, return_values=True
+            )
+            out = (values.swapaxes(1, 2) * gate).reshape(1, 1, -1)
+            streams = moe_decode.tail(
+                attention.o_proj(out), None, attention.post_proj_norm, streams, post
+            )
+        else:
+            x, topk = attention(x, mask, cache, prev_topk, positions)
+            streams = hc_expand(x, streams, post)
         x, post = self.hc_mlp_layer(streams)
-        x = self._mlp_forward(self.post_attention_layernorm(x))
+        x = self.post_attention_layernorm(x)
+        if fused and type(self.mlp) is MoE:
+            parts = self.mlp.decode_parts(x)
+            if parts is not None:
+                return (
+                    moe_decode.tail(
+                        parts[0], parts[1], self.mlp.combine_output_norm, streams, post
+                    ),
+                    topk,
+                )
+        x = self._mlp_forward(x)
         return hc_expand(x, streams, post), topk
 
 

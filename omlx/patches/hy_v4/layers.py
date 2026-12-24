@@ -24,7 +24,7 @@ from ...oqh.modules import exact_rows as oqh_exact_rows
 from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
-from . import exact, indexing, mla_decode, router_topk, verify_dispatch
+from . import exact, indexing, mla_decode, moe_decode, router_topk, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
@@ -336,20 +336,33 @@ class Router(nn.Module):
             object.__setattr__(self, "_weight_t_cache", cached)
         return cached[1]
 
+    def fused_ready(self, x: mx.array) -> bool:
+        """Whether ``x`` routes on the fused kernels (experts in id order)."""
+        weight = self.weight
+        return (
+            router_topk.ENABLED
+            and self._n_group == 1
+            and not exact.block(x)
+            and x.ndim == 2
+            and x.dtype == weight.dtype == mx.bfloat16
+            and weight.shape[0] in (256, 512, 1024)
+            and weight.shape[1] % 32 == 0
+        )
+
     def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        if self.fused_ready(x):
+            return router_topk.route(
+                router_topk.logits(x, self.weight),
+                self.e_score_correction_bias,
+                self._top_k,
+                self._norm,
+                self._scale,
+            )
         weight_t = self._weight_t()
         if exact.block(x):
             logits = exact.rowwise(lambda r: r.astype(mx.float32) @ weight_t, x)
         else:
             logits = x.astype(mx.float32) @ weight_t
-            if (
-                router_topk.ENABLED
-                and self._n_group == 1
-                and logits.shape[-1] in (256, 512, 1024)
-            ):
-                return router_topk.route(
-                    logits, self.e_score_correction_bias, self._top_k, self._norm, self._scale
-                )
         scores = mx.sigmoid(logits)
         choice = scores + self.e_score_correction_bias.astype(mx.float32)
         if self._n_group > 1:
@@ -432,6 +445,37 @@ class MoE(nn.Module):
         if "combine_output_norm" in self:
             y = self.combine_output_norm(y)
         return y.reshape(shape)
+
+    def decode_parts(self, x: mx.array):
+        """(routed up-projection, shared expert output) of one decode row.
+
+        The caller adds them, applies ``combine_output_norm`` and updates the
+        streams in one kernel. None when the fused kernels can't serve ``x``.
+        """
+        flat = x.reshape(-1, x.shape[-1])
+        activation = getattr(self.switch_mlp, "activation", None)
+        if (
+            flat.shape[0] != 1
+            or exact.block(x)
+            or x.dtype != mx.bfloat16
+            or "routed_expert_down_proj" not in self
+            or "combine_output_norm" not in self
+            or type(activation) is not ClampedSwiGLU
+            or activation.limit is None
+        ):
+            return None
+        in_order = self.gate.fused_ready(flat)
+        inds, weights = self.gate(flat)
+        routed = self.routed_expert_down_proj(flat)
+        values = routed_experts(
+            self.switch_mlp, routed, inds, weights, activation.limit, in_order=in_order
+        )
+        if values is None or values.ndim != 3:
+            return None
+        up = self.routed_expert_up_proj(moe_decode.weighted_sum(values, weights))
+        shared = self.shared_experts
+        act = moe_decode.silu_mul(shared.gate_proj(flat), shared.up_proj(flat))
+        return up, shared.down_proj(act)
 
     def _exact_experts(self, routed, inds, weights):
         """Routed experts of a verify block with one-token decode arithmetic.
@@ -815,7 +859,7 @@ class Attention(nn.Module):
             q_latent = self.embed_q(q_nope)
             if mla_decode.eligible(q_latent, q_pe, latent, k_pe, mask):
                 out = mla_decode.attend(
-                    q_latent, q_pe, latent, k_pe, topk, sinks, self.scale
+                    q_latent, q_pe, latent, k_pe, topk, self.learnable_sink_param, self.scale
                 )
                 return self.unembed_out(out)
         if topk is not None:
