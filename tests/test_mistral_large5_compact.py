@@ -298,6 +298,33 @@ class TestCompactExperts(unittest.TestCase):
                 ):
                     self.assertEqual(switch(x, idx).item(), 2)
 
+    def test_only_chunks_past_the_row_limit_restore_the_bank(self):
+        if not is_nax_available():
+            self.skipTest("NAX unavailable")
+        self.assertEqual(compact.RESTORE_MIN_TOKENS, 29960)
+        empty = mx.zeros((1,))
+        ranks = mx.zeros((512, 1), dtype=mx.int32)
+        plans = frozenset(
+            nax._plan(tokens * 10, 512, _D, _W) for tokens in (205, 29959)
+        )
+        switch = compact.CompactSwitch(
+            compact.nn.Module(), empty, empty, ranks, 8, plans
+        )
+        switch.eval()
+        with (
+            patch.object(compact.CompactSwitch, "_prefill", return_value=mx.array(1)),
+            patch.object(
+                compact.CompactSwitch,
+                "_expanded",
+                return_value=lambda *args: mx.array(2),
+            ),
+        ):
+            for tokens, path in ((205, 1), (29959, 1), (29960, 2)):
+                with self.subTest(tokens=tokens):
+                    x = mx.zeros((1, tokens, _D), dtype=mx.bfloat16)
+                    idx = mx.zeros((1, tokens, 10), dtype=mx.uint32)
+                    self.assertEqual(switch(x, idx).item(), path)
+
     def test_pack_and_decode_canary(self):
         if not is_nax_available():
             self.skipTest("NAX unavailable")
