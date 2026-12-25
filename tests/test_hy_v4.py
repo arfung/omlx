@@ -716,6 +716,124 @@ def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
     assert set(widths) == {768}
 
 
+def _shared_verify_model():
+    if not mx.metal.is_available() or not verify_dispatch._supported_gpu():
+        pytest.skip("the short verify kernels need an M5-family GPU")
+    model = _quantized_model("flash", 4, dfly=True, calm=True)
+    model.eval()
+    lm = model.language_model
+    lm.configure_mtp(True, 3)
+    return model, lm
+
+
+def _prefilled(lm, prompt):
+    cache = lm.make_cache()
+    mx.eval(lm(mx.array(prompt[None]), cache=cache).logits)
+    return cache
+
+
+def _own_check(lm, block, cache):
+    """One request's verify forward, armed as the generator arms it."""
+    cache_rollback.set_undo_armed(True)
+    language.set_dspark_verify_armed(True)
+    try:
+        out = lm(mx.array(block[None]), cache=cache, return_hidden=True)
+    finally:
+        language.set_dspark_verify_armed(False)
+        cache_rollback.set_undo_armed(False)
+    mx.eval(out.logits, out.hidden_states[0])
+    return out.logits, out.hidden_states[0]
+
+
+def _cache_arrays(cache):
+    return [
+        a for _, a in tree_flatten([c.state for c in cache]) if isinstance(a, mx.array)
+    ]
+
+
+def test_shared_verify_of_one_request_is_its_own_check():
+    _, lm = _shared_verify_model()
+    prompt, block = _ids(11, n=26), _ids(13, n=4)
+    assert lm.mtp_shared_verify_rows() == verify_dispatch.SHARED_ROWS
+    want, want_hidden = _own_check(lm, block, _prefilled(lm, prompt))
+    selections = {
+        i: layer.self_attn._captured_topk
+        for i, layer in enumerate(lm.layers)
+        if layer.self_attn._capture_topk
+    }
+    cache = _prefilled(lm, prompt)
+    logits, hidden, caches = lm.mtp_verify_rows(mx.array(block[None]), [cache])
+    assert caches[0] is cache
+    assert mx.array_equal(logits, want).item()
+    assert mx.array_equal(hidden, want_hidden).item()
+    lm.mtp_select_row(cache)
+    assert lm._dfly_cache is cache
+    assert selections
+    for i, topk in selections.items():
+        got = lm.layers[i].self_attn._captured_topk
+        assert (got is None) == (topk is None)
+        if topk is not None:
+            assert mx.array_equal(got, topk).item()
+
+
+def test_shared_verify_keeps_each_request_on_its_own_cache():
+    _, lm = _shared_verify_model()
+    prompts = [_ids(11, n=26), _ids(12, n=19), _ids(15, n=33)]
+    blocks = [_ids(13, n=4), _ids(14, n=4), _ids(16, n=4)]
+    alone = [_prefilled(lm, p) for p in prompts]
+    want = [_own_check(lm, b, c)[0] for b, c in zip(blocks, alone)]
+    caches = [_prefilled(lm, p) for p in prompts]
+    assert lm.mtp_verify_rows_ok(caches, 4)
+    assert not lm.mtp_verify_rows_ok(caches[:1], 4)
+    assert not lm.mtp_verify_rows_ok(caches, 9)
+    logits, _, caches = lm.mtp_verify_rows(mx.array(np.stack(blocks)), caches)
+    assert logits.shape[:2] == (3, 4)
+    for r, (own, cache) in enumerate(zip(alone, caches)):
+        # Rounding only: the shared projections read more rows per call.
+        np.testing.assert_allclose(
+            np.array(logits[r].astype(mx.float32)),
+            np.array(want[r][0].astype(mx.float32)),
+            atol=0.35,
+        )
+        assert mx.array_equal(
+            mx.argmax(logits[r], axis=-1), mx.argmax(want[r][0], axis=-1)
+        ).item()
+        # Each request drops its own rejected rows.
+        assert lm.mtp_partial_rollback(own, r, 3)
+        assert lm.mtp_partial_rollback(cache, r, 3)
+        mine, theirs = _cache_arrays(cache), _cache_arrays(own)
+        assert [a.shape for a in mine] == [a.shape for a in theirs]
+        for a, b in zip(mine, theirs):
+            np.testing.assert_allclose(
+                np.array(a.astype(mx.float32)),
+                np.array(b.astype(mx.float32)),
+                atol=0.35,
+            )
+    with pytest.raises(RuntimeError):
+        lm.mtp_select_row(alone[0])
+
+
+def test_concurrent_requests_verify_in_one_shared_forward(monkeypatch):
+    assert apply_mlx_lm_mtp_patch()
+    model, lm = _shared_verify_model()
+    prompts = [_ids(11, n=26), _ids(12, n=19)]
+    shared = []
+    original = type(lm).mtp_verify_rows
+
+    def tracked(self, inputs, row_caches):
+        shared.append(tuple(inputs.shape))
+        return original(self, inputs, row_caches)
+
+    monkeypatch.setattr(type(lm), "mtp_verify_rows", tracked)
+    together = _generate(model, prompts, 10, use_mtp=True)
+    assert len(shared) > 2
+    assert {rows for rows, _ in shared} == {2}
+    monkeypatch.setattr(type(lm), "mtp_shared_verify_rows", lambda self: 0)
+    shared.clear()
+    assert _generate(model, prompts, 10, use_mtp=True) == together
+    assert not shared
+
+
 def _checkpoint(path, cfg, model):
     """Save a tiny model as an oMLX-layout BF16 checkpoint."""
     weights = {

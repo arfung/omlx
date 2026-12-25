@@ -391,7 +391,7 @@ class MoE(nn.Module):
             y = self._exact_experts(routed, inds, weights)
         else:
             y = None
-            if verify_dispatch.eligible(routed.shape[0]):
+            if verify_dispatch.rows_eligible(routed.shape[0]):
                 activation = getattr(self.switch_mlp, "activation", None)
                 if type(activation) is ClampedSwiGLU and activation.limit is not None:
                     y = routed_experts(

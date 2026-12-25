@@ -318,6 +318,94 @@ class LayerStack:
             streams, prepared = graph(attended, *args)
         return streams, prepared, topk
 
+    def rows(self, streams, caches, masks, engram_inputs, width, captured):
+        """Verify blocks of several requests in one pass over the layers.
+
+        ``streams`` holds the requests' rows one after the other,
+        [1, requests * width, ...]. Every step that treats a row alone runs
+        once for all of them. Each request's attention reads and extends its
+        own cache, ``caches[r]``, as its own verify forward would.
+        ``captured[r]`` receives the request's drafter selections by layer.
+        """
+        count = len(caches)
+        spans = [(r * width, (r + 1) * width) for r in range(count)]
+        prev = [None] * count
+        prepared = ()
+        for i, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            kind = attn.kind
+            if not self.ready[i]:
+                parts = []
+                for r, (lo, hi) in enumerate(spans):
+                    inputs = None
+                    if engram_inputs is not None:
+                        inputs = tuple(e[:, lo:hi] for e in engram_inputs)
+                    out, topk = layer(
+                        streams[:, lo:hi],
+                        masks[r].get(kind),
+                        caches[r][i],
+                        prev[r],
+                        inputs,
+                        None,
+                    )
+                    parts.append(out)
+                    if kind == "sparse":
+                        prev[r] = topk
+                    if attn._capture_topk:
+                        captured[r][i] = attn._captured_topk
+                streams = mx.concatenate(parts, axis=1)
+                prepared = ()
+                continue
+            if not prepared:
+                if "engram_layer" in layer and engram_inputs is not None:
+                    streams = streams + layer.engram_layer(streams, *engram_inputs)
+                prepared = _project(
+                    layer, streams, _mix_weight(layer.hc_attn_layer.hc_pre)
+                )
+            x, post, (gate, qr, q, qp, k, kp) = prepared
+            attended = []
+            for r, (lo, hi) in enumerate(spans):
+                mask = masks[r].get(kind)
+                part = (
+                    gate[:, lo:hi],
+                    qr[:, lo:hi],
+                    q[:, :, lo:hi],
+                    qp[:, :, lo:hi],
+                    k[:, :, lo:hi],
+                    kp[:, :, lo:hi],
+                )
+                kv, topk, _, q_r, qp_r, k_r, kp_r, sinks = attn._prepare_cache(
+                    x[:, lo:hi], part, mask, caches[r][i], prev[r], None
+                )
+                keys, values = kv.update_and_fetch(k_r, kp_r)
+                attended.append(
+                    attn._verify(q_r, qp_r, keys, values, topk, mask, sinks)
+                )
+                if kind == "sparse":
+                    prev[r] = topk
+                if attn._capture_topk:
+                    captured[r][i] = attn._captured_topk
+            following = self.following[i]
+            key = (i, "rows")
+            graph = self.graphs.get(key)
+            if graph is None:
+                graph = self.graphs[key] = _build_layer(layer, following, False)
+            weight = _mix_weight(layer.hc_mlp_layer.hc_pre)
+            next_weight = (
+                weight
+                if following is None
+                else _mix_weight(following.hc_attn_layer.hc_pre)
+            )
+            streams, prepared = graph(
+                mx.concatenate(attended, axis=2),
+                gate,
+                streams,
+                post,
+                weight,
+                next_weight,
+            )
+        return streams
+
     def __call__(self, streams, windows, masks, engram_inputs, positions):
         prev_topk = None
         prepared = ()

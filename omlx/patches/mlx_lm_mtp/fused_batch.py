@@ -328,10 +328,15 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
     started = time.perf_counter()
     logits, hidden, caches = host.mtp_verify_rows(inputs, caches)
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
-    jobs = [] if bg._dspark_host(batch.model) is not None else None
+    drafter = bg._dspark_host(batch.model)
+    # A host without dspark_hidden_rows drafts each request's next block alone.
+    jobs = [] if callable(getattr(drafter, "dspark_hidden_rows", None)) else None
+    select = getattr(host, "mtp_select_row", None)
     for i, ((index, row), state, cache) in enumerate(zip(rows, states, caches)):
         row.prompt_cache = cache
         bg._set_singleton_mrope_delta(row)
+        if select is not None:
+            select(cache)
         bg._run_verify_cycle_chain(
             row,
             state,

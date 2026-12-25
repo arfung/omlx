@@ -17,6 +17,7 @@ from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4 import verify_qmv
 from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from ..deepseek_v41.mtp import AcceptanceDepthController
+from ..mlx_lm_mtp import cache_rollback
 from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
 from . import exact, fused, moe_decode, verify_dispatch
 from . import kernels as hc_kernels
@@ -260,6 +261,47 @@ class TextModel(nn.Module):
                 prev_topk = topk
         return self.norm(self.hc_head(streams))
 
+    def shared_ready(self) -> bool:
+        """Whether the short verify stack serves several requests' blocks at once."""
+        if (
+            self.training
+            or not hc_kernels.available()
+            or not verify_dispatch._supported_gpu()
+            or mx.default_device() != mx.gpu
+        ):
+            return False
+        stack = self._verify_stack
+        if stack is None or not stack.matches(self.layers):
+            sample = mx.zeros(
+                (1, 2, self.args.hidden_size), dtype=self.norm.weight.dtype
+            )
+            verify_dispatch.set_armed(True)
+            try:
+                stack = LayerStack(self.layers, sample)
+            finally:
+                verify_dispatch.set_armed(False)
+            object.__setattr__(self, "_verify_stack", stack)
+        return any(stack.ready)
+
+    def verify_rows(self, inputs, caches, engram_inputs, captured):
+        """Final hidden [1, requests * width, d] of several requests' verify blocks.
+
+        ``inputs`` is [requests, width] and ``caches`` holds each request's own
+        cache. The caller has checked ``shared_ready``.
+        """
+        count, width = inputs.shape
+        h = self.embed_tokens(inputs.reshape(1, -1))
+        masks = [self._masks(h[:, :width], cache) for cache in caches]
+        rows = count * width
+        streams = mx.contiguous(
+            mx.broadcast_to(h[:, :, None, :], (1, rows, self.args.hc_mult, h.shape[-1]))
+        )
+        with verify_dispatch.shared_rows(rows):
+            streams = self._verify_stack.rows(
+                streams, caches, masks, engram_inputs, width, captured
+            )
+        return self.norm(self.hc_head(streams))
+
 
 def _latent_cache(cache):
     if isinstance(cache, CacheList):
@@ -426,8 +468,9 @@ class LanguageModel(nn.Module):
     rolls the target caches back with ``mtp_partial_rollback``.
     """
 
-    # Batched requests draft too. Each row verifies alone on the cache the
-    # generator extracts for it, so the drafter reads that row's caches.
+    # Batched requests draft too. Every request verifies on the cache the
+    # generator extracts for it, alone or in a forward shared with the others
+    # (mtp_verify_rows), so the drafter reads that request's caches.
     _omlx_mtp_multi_request = True
     _omlx_mtp_independent_verify = True
 
@@ -441,6 +484,7 @@ class LanguageModel(nn.Module):
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.media_token_ids = (120120, 120124)
         self._dfly_cache = None
+        self._row_contexts = []
         # Not an array attribute, which nn.Module would count as a parameter.
         self._position_delta = SimpleNamespace(value=None)
         self.configure_mtp(False)
@@ -614,6 +658,71 @@ class LanguageModel(nn.Module):
                 self.model.embed_tokens, hidden, previous, index, logits
             )
         return logits
+
+    def mtp_shared_verify_rows(self) -> int:
+        """Rows one ``mtp_verify_rows`` forward holds (0: requests verify alone)."""
+        if EXACT_VERIFY or not self.model.shared_ready():
+            return 0
+        return verify_dispatch.SHARED_ROWS
+
+    def mtp_verify_rows_ok(self, row_caches, width) -> bool:
+        return (
+            len(row_caches) > 1
+            and 2 <= width <= verify_dispatch.MAX_ROWS
+            and len(row_caches) * width <= self.mtp_shared_verify_rows()
+            and all(
+                len(cache) == len(self.layers) and all(c is not None for c in cache)
+                for cache in row_caches
+            )
+        )
+
+    def mtp_verify_rows(self, inputs, row_caches):
+        """Verify several requests' blocks (``inputs``: [requests, width]) in one forward.
+
+        Returns (logits, final hidden, the requests' caches). Each request's
+        cache, undo record and drafter selections are those of its own verify
+        forward; ``mtp_select_row`` hands one request's to the drafter.
+        """
+        count, width = inputs.shape
+        captured = [{} for _ in row_caches]
+        engram = None
+        if self.config.engram_layer_ids:
+            parts = [
+                self._engram_inputs(inputs[r : r + 1], cache)
+                for r, cache in enumerate(row_caches)
+            ]
+            engram = tuple(mx.concatenate(p, axis=1) for p in zip(*parts))
+        cache_rollback.set_undo_armed(True)
+        set_dspark_verify_armed(True)
+        try:
+            hidden = self.model.verify_rows(inputs, row_caches, engram, captured)
+            logits = self.project(hidden)
+        finally:
+            set_dspark_verify_armed(False)
+            cache_rollback.set_undo_armed(False)
+        self._row_contexts = [
+            (cache, selections) for cache, selections in zip(row_caches, captured)
+        ]
+        return (
+            logits.reshape(count, width, -1),
+            hidden.reshape(count, width, -1),
+            row_caches,
+        )
+
+    def mtp_select_row(self, cache) -> None:
+        """Point the drafter at one request of the last ``mtp_verify_rows``."""
+        at = next(
+            (i for i, (row, _) in enumerate(self._row_contexts) if row is cache), None
+        )
+        if at is None:
+            raise RuntimeError("request was not part of the last shared verify")
+        # Popped, so a finished request's cache is not kept alive here.
+        _, selections = self._row_contexts.pop(at)
+        self._dfly_cache = cache
+        self._position_delta.value = None
+        for index, layer in enumerate(self.layers):
+            if layer.self_attn._capture_topk:
+                layer.self_attn._captured_topk = selections.get(index)
 
     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
         """Drop the rejected drafts from every target cache.
