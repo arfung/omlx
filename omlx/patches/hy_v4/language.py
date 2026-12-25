@@ -391,12 +391,30 @@ def _dfly_block(host, hidden, anchor, start, histories, width):
     if not cfg.has_own_lm_head and host.config.tie_word_embeddings:
         return block
     head = draft.lm_head if cfg.has_own_lm_head else host.lm_head
-    if not isinstance(head, nn.Linear) or not verify_qmv.dense_eligible(
-        head, block, max_rows=cfg.block_size - 1
-    ):
+    # Only the base projection is independent of the sampled token, so it runs
+    # once for every slot: the head's weights are read once per block instead
+    # of once per drafted token.
+    if isinstance(head, nn.Linear):
+        if verify_qmv.dense_eligible(head, block, max_rows=cfg.block_size - 1):
+            return block, exact._dense_rows(head, block)
         return block
-    # Only the base projection is independent of the sampled token.
-    return block, exact._dense_rows(head, block)
+    base = _quantized_head_rows(head, block)
+    return block if base is None else (block, base)
+
+
+def _quantized_head_rows(head, block):
+    """Every slot's base logits from an 8-bit head with one-row arithmetic,
+    or None when the row-exact kernel does not fit the head."""
+    if not hasattr(head, "scales") or "bias" in head:
+        return None
+    rows = block.reshape(-1, block.shape[-1])
+    step = verify_qmv.MAX_ROWS
+    chunks = [rows[i : i + step] for i in range(0, rows.shape[0], step)]
+    if not all(len(c) < 2 or verify_qmv.eligible(head, c) for c in chunks):
+        return None
+    out = [head(c) if len(c) < 2 else verify_qmv.exact_verify_qmv(head, c) for c in chunks]
+    out = out[0] if len(out) == 1 else mx.concatenate(out)
+    return out.reshape(*block.shape[:-1], out.shape[-1])
 
 
 class LanguageModel(nn.Module):

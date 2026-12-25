@@ -1487,3 +1487,44 @@ def test_router_caches_fp32_weight_per_loaded_weight():
         for a, b in zip(got, want):
             np.testing.assert_array_equal(np.array(a), np.array(b))
         assert router._weight_t_cache[0] is router.weight
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+def test_draft_block_projects_a_quantized_head_once_with_one_row_arithmetic():
+    """An 8-bit head projects every draft slot in one read of its weights and
+    gives each slot the logits of its own one-row projection."""
+    mx.random.seed(21)
+    head = nn.Linear(512, 4096, bias=False)
+    head.weight = (mx.random.normal((4096, 512)) * 0.05).astype(mx.bfloat16)
+    quantized = head.to_quantized(group_size=64, bits=8)
+    with mx.stream(mx.gpu):
+        for width in (2, 4, 6, 7):
+            block = (mx.random.normal((1, width, 512)) * 0.5).astype(mx.bfloat16)
+            base = language._quantized_head_rows(quantized, block)
+            assert base.shape == (1, width, 4096) and base.dtype == mx.bfloat16
+            for i in range(width):
+                want = quantized(block[:, i])
+                assert mx.array_equal(
+                    base[:, i].view(mx.uint16), want.view(mx.uint16)
+                ).item()
+        block = (mx.random.normal((1, 4, 512)) * 0.5).astype(mx.bfloat16)
+        # Other bit widths, biased heads and odd widths keep one call per slot.
+        assert (
+            language._quantized_head_rows(head.to_quantized(group_size=64, bits=4), block)
+            is None
+        )
+        biased = nn.Linear(512, 4096, bias=True)
+        biased.set_dtype(mx.bfloat16)
+        assert (
+            language._quantized_head_rows(biased.to_quantized(group_size=64, bits=8), block)
+            is None
+        )
+        narrow = nn.Linear(384, 4096, bias=False)
+        narrow.set_dtype(mx.bfloat16)
+        assert (
+            language._quantized_head_rows(
+                narrow.to_quantized(group_size=64, bits=8), block[..., :384]
+            )
+            is None
+        )
+        assert language._quantized_head_rows(head, block) is None

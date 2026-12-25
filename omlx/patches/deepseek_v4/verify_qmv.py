@@ -364,6 +364,10 @@ def _multi_kernel():
     )
 
 
+# Rows per call of the row-exact 8-bit kernel.
+MAX_ROWS = 6
+
+
 def eligible(module, inputs: mx.array) -> bool:
     """Return whether ``module(inputs)`` has an exact fast-kernel layout."""
     if inputs.ndim < 2 or module.weight.ndim != 2:
@@ -373,7 +377,7 @@ def eligible(module, inputs: mx.array) -> bool:
     output_dims = int(module.scales.shape[0])
     mode = getattr(module, "mode", "affine")
     return (
-        2 <= rows <= 6
+        2 <= rows <= MAX_ROWS
         and int(module.bits) == 8
         and mode in ("mxfp8", "affine")
         and int(module.group_size) in (32, 64, 128)
