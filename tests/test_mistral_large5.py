@@ -2008,7 +2008,7 @@ def test_batched_rollback_ragged_accepted_matches_serial() -> None:
             assert mx.allclose(batched[step][r : r + 1], reference, atol=1e-3).item()
 
 
-def test_batched_mtp_stops_above_two_rows() -> None:
+def test_batched_mtp_stops_above_four_rows() -> None:
     model = Model(_tiny_config())
     model.language_model.attach_mtp()
     model.language_model.configure_mtp(True)
@@ -2023,7 +2023,8 @@ def test_batched_mtp_stops_above_two_rows() -> None:
         )
 
     assert mtp_bg._is_mtp_batch_eligible(batch(2))
-    assert not mtp_bg._is_mtp_batch_eligible(batch(3))
+    assert mtp_bg._is_mtp_batch_eligible(batch(4))
+    assert not mtp_bg._is_mtp_batch_eligible(batch(5))
 
 @needs_metal
 def test_batched_verify_compiled_gdp_rollback_matches_serial() -> None:

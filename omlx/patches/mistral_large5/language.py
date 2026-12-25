@@ -300,7 +300,7 @@ class LanguageModel(nn.Module):
         self.unemb_logits_in_fp32 = bool(config.unemb_logits_in_fp32)
         self._omlx_mtp_decode_enabled = False
         self._omlx_mtp_chain = False
-        self._omlx_mtp_max_batch = 2
+        self._omlx_mtp_max_batch = 4
         self._omlx_mtp_depth = 3
         self._omlx_mtp_depth_fixed = False
         if not config.tie_word_embeddings:
