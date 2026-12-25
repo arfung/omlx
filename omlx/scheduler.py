@@ -10766,7 +10766,10 @@ class Scheduler:
     ) -> None:
         """Preserve a verified terminal boundary after the generator drops its UID.
 
-        Only an aligned end qualifies; a prefill tail below it does not block it.
+        An aligned end is a block boundary; a prefill tail below it does not
+        block it. Any other end inside reusable output is a tail, at the
+        position the cache reached: the last token is often sampled but not
+        forwarded, and a cache ahead of the emitted tokens holds unknown ones.
         """
         if getattr(request, "skip_cache_store", False):
             return
@@ -10779,12 +10782,8 @@ class Scheduler:
         if (
             block_size <= 0
             or token_count <= 0
-            or token_count % block_size
             or not self._detect_boundary_snapshot_need()
         ):
-            return
-        existing = self._boundary_cache_snapshots.get(request.request_id)
-        if existing and max(existing) >= token_count:
             return
 
         # Composite caches use their leading token-position leaf; later
@@ -10795,7 +10794,27 @@ class Scheduler:
             for layer in cache
             if (offset := _first_leaf_cache_offset(layer)) is not None
         ]
-        if not offsets or any(offset != token_count for offset in offsets):
+        if not offsets or any(offset != offsets[0] for offset in offsets):
+            return
+        end = offsets[0]
+        existing = self._boundary_cache_snapshots.get(request.request_id)
+        if existing and max(existing) >= end:
+            return
+        if end % block_size:
+            if len(request.prompt_token_ids) < end <= token_count:
+                self._on_prefill_boundary_snapshot(
+                    request.request_id,
+                    [
+                        c
+                        if type(c).__name__ not in _KNOWN_SLICEABLE_CACHE_TYPES
+                        else None
+                        for c in cache
+                    ],
+                    end,
+                    source=_TAIL_SNAPSHOT_SOURCE,
+                )
+            return
+        if end != token_count:
             return
         self._on_prefill_boundary_snapshot(
             request.request_id,

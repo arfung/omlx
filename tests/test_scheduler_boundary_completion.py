@@ -121,16 +121,16 @@ def test_completed_hybrid_boundary_reuses_final_response(
 
         extended = tokens + [0, 9, 10]
         table, remaining = prefix.fetch_cache("next", extended)
-        # The generator prefilled directly, so no prefill tail was captured;
-        # only an aligned completion boundary is reusable here. Unaligned
-        # replies are not stored: the next turn renders them differently on
-        # reasoning templates.
-        if total_tokens % 4:
+        # The generator prefilled directly, so no prefill snapshot was captured:
+        # the completion boundary is the only restore point, on the block grid
+        # or as a tail. Split storage also needs a checkpoint for the full block
+        # under a tail, which only prefill captures.
+        if split and total_tokens == 5:
             assert table is None
             assert remaining == extended
         else:
             assert table is not None and table.num_tokens == total_tokens
-            if split:
+            if split and total_tokens % 4 == 0:
                 sidecars = list(
                     (tmp_path / "cache" / "_gdn_sidecars").rglob("*.safetensors")
                 )
@@ -246,18 +246,24 @@ def test_completion_boundary_counts_output_only_when_reasoning_is_preserved(
 
 
 @pytest.mark.parametrize(
-    "total_tokens,existing,expected",
+    "total_tokens,offset,existing,expected",
     [
-        (8, {}, True),
-        (8, {3: object()}, True),
-        (8, {8: object()}, False),
-        (5, {}, False),
+        (8, 8, {}, 8),
+        (8, 8, {3: object()}, 8),
+        (8, 8, {8: object()}, None),
+        (5, 5, {}, 5),
+        # The last token was sampled but not forwarded.
+        (6, 5, {}, 5),
+        (9, 8, {}, None),
+        # The cache ran ahead of the emitted tokens.
+        (5, 6, {}, None),
+        (5, 5, {5: object()}, None),
     ],
 )
-def test_completion_capture_ignores_older_tail_but_stays_aligned(
-    mock_model, mock_tokenizer, total_tokens, existing, expected
+def test_completion_capture_ignores_older_tail_and_keeps_an_unaligned_end_as_a_tail(
+    mock_model, mock_tokenizer, total_tokens, offset, existing, expected
 ):
-    """A prefill tail below the end must not block the aligned completion capture."""
+    """A prefill tail below the end must not block the completion capture; an end off the block grid is a tail."""
     scheduler = Scheduler(
         model=mock_model,
         tokenizer=mock_tokenizer,
@@ -275,19 +281,17 @@ def test_completion_capture_ignores_older_tail_but_stays_aligned(
     request.output_token_ids = list(range(6, 6 + total_tokens - 3))
     scheduler._boundary_cache_snapshots[request.request_id] = dict(existing)
     cache = [
-        SimpleNamespace(
-            caches=[SimpleNamespace(offset=total_tokens), SimpleNamespace()]
-        )
+        SimpleNamespace(caches=[SimpleNamespace(offset=offset), SimpleNamespace()])
     ]
 
     scheduler._capture_finished_boundary_snapshot(request, cache)
 
-    assert scheduler._on_prefill_boundary_snapshot.called is expected
+    assert scheduler._on_prefill_boundary_snapshot.called is (expected is not None)
     if expected:
         args = scheduler._on_prefill_boundary_snapshot.call_args.args
         kwargs = scheduler._on_prefill_boundary_snapshot.call_args.kwargs
-        assert args[2] == total_tokens
-        assert kwargs["source"] == "completion"
+        assert args[2] == expected
+        assert kwargs["source"] == ("prefill_tail" if expected % 4 else "completion")
     scheduler.shutdown()
 
 
