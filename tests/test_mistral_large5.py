@@ -1931,19 +1931,20 @@ def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
 
 
 @needs_metal
+@pytest.mark.parametrize("width", [3072, 5632])
 def test_mtp_draft_head_projects_through_q4_copy(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, width: int
 ) -> None:
-    linear = nn.Linear(3072, 4096, bias=False)
+    linear = nn.Linear(width, 4096, bias=False)
     linear.set_dtype(mx.bfloat16)
     q4 = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=4)
     for rows in (1, 2):
-        x = mx.random.normal((1, rows, 3072), key=mx.random.key(51 + rows))
+        x = mx.random.normal((1, rows, width), key=mx.random.key(51 + rows))
         got = affine_q4_decode_head(x, q4.weight, q4.scales, q4.biases)
         assert mx.allclose(got, q4(x), rtol=1e-5, atol=2e-5).item()
 
     lm = Model(_tiny_config()).language_model
-    weight = mx.random.normal((65536, 3072), key=mx.random.key(52)) * 0.02
+    weight = mx.random.normal((65536, width), key=mx.random.key(52)) * 0.02
     head = nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=8)
     head.weight, scales, biases = mx.quantize(weight.astype(mx.bfloat16), 64, 8)
     head.scales, head.biases = scales.astype(mx.bfloat16), biases.astype(mx.bfloat16)
@@ -1958,7 +1959,7 @@ def test_mtp_draft_head_projects_through_q4_copy(
         return project(x, weight, scales, biases)
 
     monkeypatch.setattr(mistral5_language, "affine_q4_decode_head", record_q4)
-    h = mx.random.normal((2, 1, 3072), key=mx.random.key(53)).astype(mx.bfloat16)
+    h = mx.random.normal((2, 1, width), key=mx.random.key(53)).astype(mx.bfloat16)
     draft = lm._project_mtp_draft_logits(h)
     assert q4_rows == [2]
     assert draft.shape == (2, 1, 65536)

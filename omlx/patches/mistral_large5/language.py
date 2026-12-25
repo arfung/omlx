@@ -403,8 +403,9 @@ class LanguageModel(nn.Module):
             and head.group_size == 64
             and head.weight.shape[0] >= 65536
             and head.weight.shape[0] % 8 == 0
-            and head.weight.shape[1] * 32 == 3072 * head.bits
-            and head.scales.shape == (head.weight.shape[0], 48)
+            and head.weight.shape[1] * 32 % (64 * head.bits) == 0
+            and head.scales.shape
+            == (head.weight.shape[0], head.weight.shape[1] * 32 // (64 * head.bits))
             and head.biases.shape == head.scales.shape
             and head.weight.dtype == mx.uint32
             and head.scales.dtype == head.biases.dtype == mx.bfloat16
@@ -447,12 +448,11 @@ class LanguageModel(nn.Module):
             not self.training
             and h.ndim == 3
             and 1 <= h.shape[0] * h.shape[1] <= 8
-            and h.shape[2] == 3072
             and mx.default_device() == mx.gpu
         ):
             draft_head = self._get_mtp_draft_lm_head()
-            if draft_head is not None:
-                x = h.astype(mx.float32).reshape(1, -1, 3072)
+            if draft_head is not None and draft_head[1].shape[1] * 64 == h.shape[2]:
+                x = h.astype(mx.float32).reshape(1, -1, h.shape[2])
                 return affine_q4_decode_head(x, *draft_head).reshape(*h.shape[:2], -1)
         return self._project_logits(h)
 
