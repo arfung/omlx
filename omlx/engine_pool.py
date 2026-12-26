@@ -623,6 +623,32 @@ class EnginePool:
             else entry.estimated_size
         )
 
+    @staticmethod
+    def _mistral5_compaction_saving(
+        entry: EngineEntry, runtime_settings: object
+    ) -> int:
+        """Bytes the Mistral Large 5 loader frees by packing zero expert channels.
+
+        The loader packs MXFP4 routed experts when ``compact_experts`` is on
+        (the default), the checkpoint qualifies and the GPU has the NAX
+        kernels, but not when experts stream from disk.
+        The memory check runs before the load, so it reads the saving from the
+        checkpoint instead (``compact_estimate``).
+        """
+        if (
+            entry.config_model_type != "mistral_large5"
+            or not getattr(runtime_settings, "compact_experts", True)
+            or getattr(runtime_settings, "moe_expert_offload_enabled", False)
+        ):
+            return 0
+        from .custom_kernels.nax import is_nax_available
+
+        if not is_nax_available():
+            return 0
+        from .patches.mistral_large5.compact_estimate import compaction_saving_bytes
+
+        return compaction_saving_bytes(entry.model_path)
+
     def _entry_runtime_resident_size(
         self,
         entry: EngineEntry,
@@ -686,27 +712,15 @@ class EnginePool:
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):
             base = min(base, entry.text_only_size)
-        if (
-            entry.config_model_type == "mistral_large5"
-            and getattr(runtime_settings, "compact_experts", True)
-            and not getattr(runtime_settings, "moe_expert_offload_enabled", False)
-        ):
-            from .custom_kernels.nax import is_nax_available
-
-            # The load packs only on these GPUs; elsewhere it keeps the full bank.
-            if is_nax_available():
-                from .patches.mistral_large5.compact_estimate import (
-                    compaction_saving_bytes,
+        saved = self._mistral5_compaction_saving(entry, runtime_settings)
+        if saved:
+            if log_decision:
+                logger.info(
+                    "Expert compaction takes %s off the projected memory for %s",
+                    format_size(saved),
+                    entry.model_id,
                 )
-
-                saved = compaction_saving_bytes(entry.model_path)
-                if saved and log_decision:
-                    logger.info(
-                        "Expert compaction takes %s off the projected memory for %s",
-                        format_size(saved),
-                        entry.model_id,
-                    )
-                base = max(0, base - saved)
+            base = max(0, base - saved)
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -3241,6 +3255,12 @@ class EnginePool:
             # in-process footprint, so report why Splash cannot serve first.
             self._selected_splash_target(entry, load_settings, entry.engine_type)
             self._uses_transformers(entry, load_settings, entry.engine_type)
+            # The first read of a checkpoint's expert channels takes about 20 s
+            # for NemoChonk Flash; keep it off the event loop. Later reads hit
+            # the estimate's cache.
+            await asyncio.to_thread(
+                self._mistral5_compaction_saving, entry, load_settings
+            )
             admission_size = self._entry_runtime_resident_size(
                 entry,
                 load_settings,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The packed size the memory check uses for ``compact_experts``."""
+"""The packed size the memory check charges for Mistral Large 5."""
 
 import json
 import tempfile

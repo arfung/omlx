@@ -191,7 +191,7 @@ def _saving(root: str, stamp: tuple) -> int:
 
 
 def compaction_saving_bytes(model_path: str | Path) -> int:
-    """Bytes ``compact_experts`` frees for the checkpoint at ``model_path``.
+    """Bytes the loader's expert packing frees for the checkpoint at ``model_path``.
 
     Zero when the checkpoint does not qualify or cannot be read. The first call
     for a checkpoint reads every routed down projection; later calls are free
