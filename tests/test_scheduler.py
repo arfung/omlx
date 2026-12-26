@@ -2526,6 +2526,26 @@ class TestSchedulerStatistics:
             expected or 2048
         )
 
+    @pytest.mark.parametrize("nax", [False, True])
+    def test_mistral_large5_contended_prefill_chunk_carries_its_fixed_cost(
+        self, mock_model, mock_tokenizer, nax
+    ):
+        """While a request generates, a NemoChonk chunk on tensor units is not
+        cut to the stall target: each chunk pays a fixed pass over the experts."""
+        mock_model.config.model_type = "mistral_large5"
+        with patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax):
+            scheduler = Scheduler(
+                model=mock_model,
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(prefill_step_size=2048),
+            )
+        scheduler.running = {"r1": MagicMock()}
+        scheduler._prefill_tps_best = 2000.0
+        # 0.5 s at 2000 tok/s is 1000 tokens, 960 on the 64-token grid.
+        expected = scheduler_module._MISTRAL5_CONTENDED_PREFILL_CHUNK if nax else 960
+        assert scheduler._contended_prefill_cap() == expected
+        assert scheduler._prefill_step_size_for_progress(8192, 100_000) == expected
+
     def test_offload_slots_released_for_a_lone_prefill_until_decode(
         self, mock_model, mock_tokenizer
     ):
