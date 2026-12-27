@@ -1307,6 +1307,29 @@ class TestApplySettingsOverrides:
         # Saved settings are the user's; discovery does not touch them.
         assert not manager.get_settings("saved").mtp_enabled
 
+    def test_new_mistral_large5_checkpoints_start_with_affine8_kv(self, tmp_path):
+        models = tmp_path / "models"
+        for name in ("new", "saved"):
+            path = models / name
+            path.mkdir(parents=True)
+            (path / "config.json").write_text(
+                json.dumps({"model_type": "mistral_large5"})
+            )
+            (path / "model.safetensors").write_bytes(b"0" * 1024)
+        manager = ModelSettingsManager(tmp_path / "settings")
+        manager.set_settings("saved", ModelSettings(model_alias="mine"))
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(models))
+
+        pool.apply_settings_overrides(manager)
+
+        started = manager.get_settings("new")
+        assert started.turboquant_kv_enabled is True
+        assert started.turboquant_kv_scheme == "affine8"
+        assert started.turboquant_kv_bits == 8
+        # Saved settings are the user's; discovery does not touch them.
+        assert manager.get_settings("saved").turboquant_kv_enabled is False
+
     def test_recommended_sampling_keeps_ocr_defaults(self, tmp_path):
         (tmp_path / "generation_config.json").write_text(
             json.dumps({"temperature": 0.7, "top_p": 0.8})
