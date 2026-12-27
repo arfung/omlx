@@ -71,10 +71,9 @@ capacity, block storage, restore and draft rollback are unchanged. The draft
 head's own cache is not packed. TurboQuant and Affine4 are not available for this
 model; selecting them leaves the native layout in place.
 
-A Mistral Large 5 checkpoint that has no saved settings starts with this
-setting on. Cache blocks written in one layout are not read in the other.
-Turning the setting on or off reloads the engine and the first request of each
-conversation recomputes its prefix.
+Cache blocks written in one layout are not read in the other. Turning the
+setting on or off reloads the engine and the first request of each conversation
+recomputes its prefix.
 
 ## Format comparison
 

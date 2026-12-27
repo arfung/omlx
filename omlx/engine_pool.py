@@ -1852,8 +1852,7 @@ class EnginePool:
 
         Applies model_type_override, then saves the recommended sampling
         settings of generation models that have no saved settings yet. A
-        new checkpoint with Lightning MTP weights also starts with MTP on,
-        and a new Mistral Large 5 checkpoint with its K/V cache in Affine8.
+        new checkpoint with Lightning MTP weights also starts with MTP on.
         Returns the initial-settings result, including any models whose
         settings could not be saved.
         """
@@ -1876,16 +1875,6 @@ class EnginePool:
             values = self.recommended_sampling_settings(entry)
             if self._starts_with_lightning_mtp(entry):
                 values["mtp_enabled"] = True
-            if (
-                entry.config_model_type == "mistral_large5"
-                and not entry.is_helper
-                and entry.source_type != "cluster"
-            ):
-                values.update(
-                    turboquant_kv_enabled=True,
-                    turboquant_kv_scheme="affine8",
-                    turboquant_kv_bits=8,
-                )
             if values:
                 initial[model_id] = values
         result = settings_manager.add_initial_settings(initial)
