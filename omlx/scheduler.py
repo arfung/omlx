@@ -731,6 +731,21 @@ class _CacheKeys(NamedTuple):
     extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None
 
 
+@dataclass
+class _KeptTurnCache:
+    """A finished request's cache, held for the next turn of its conversation.
+
+    ``tokens`` is the sequence the request stored; ``layers`` rebuilds the cache
+    at its end. A layer is a live cache to trim there, or the stored end's
+    extracted state for a layer that cannot be trimmed.
+    """
+
+    tokens: Any
+    keys: _CacheKeys
+    layers: list[tuple[Any, dict[str, Any] | None]]
+    nbytes: int
+
+
 def _can_reuse_drafter_context(request: Request) -> bool:
     return not request.bypass_prefix_cache and not request.vlm_extra_keys_for_cache
 
@@ -2755,6 +2770,9 @@ class Scheduler:
     """
 
     _DEFERRED_CLEAR_DELAY: int = 8
+    # The last finished request's cache, kept for the next turn of its
+    # conversation (see _keep_turn_cache).
+    _kept_turn_cache: "_KeptTurnCache | None" = None
     # Prefill boundary snapshots stay in RAM (no staging write) only while
     # they total at most this much and usage stays this far below the soft
     # limit. They are spilled before any throttle, rejection or reclaim.
@@ -6540,7 +6558,11 @@ class Scheduler:
             - unreleased_graphics_bytes(active + cache, fresh=refresh_mlx_active)
             - hot_cache_bytes
         )
-        return max(active, phys, 0)
+        # The kept cache goes to the request that is being priced, which is
+        # charged for its cached tokens, or is dropped before any other runs.
+        kept = getattr(self, "_kept_turn_cache", None)
+        kept_bytes = kept.nbytes if kept is not None else 0
+        return max(active - kept_bytes, phys - kept_bytes, 0)
 
     def get_active_hot_cache_block_hashes(self) -> set[bytes]:
         """Return hot-cache block hashes owned by admitted or queued requests."""
@@ -12053,6 +12075,94 @@ class Scheduler:
     def _prefix_cache_for(self, request: Request) -> BlockAwarePrefixCache | None:
         return None if request.bypass_prefix_cache else self.block_aware_cache
 
+    def _keep_turn_cache(
+        self,
+        finished_ids: set[str],
+        request: Request,
+        tokens: list[int],
+        stored_end: list[dict[str, Any]],
+        live: list[Any] | None,
+    ) -> None:
+        """Hold ``request``'s cache ``live`` at the end of ``tokens`` for its next turn.
+
+        ``stored_end`` is the extracted state the request stores at that end.
+        Held only while nothing else runs or waits, and only for a layout made
+        of plain KV caches, which trim to the end, and state arrays captured
+        there.
+        """
+        self._kept_turn_cache = None
+        if (
+            live is None
+            or len(live) != len(stored_end)
+            or self.waiting
+            or self.prefilling
+            or any(rid not in finished_ids for rid in self.running)
+        ):
+            return
+        end = len(tokens)
+        layers: list[tuple[Any, dict[str, Any] | None]] = []
+        arrays: list[mx.array] = []
+        for cache, state in zip(live, stored_end):
+            leaves = list(_iter_leaf_caches([cache]))
+            if all(type(c) in _STEP_GROWN_KV_CACHE_TYPES for c in leaves):
+                if any(c.keys is None or c.offset < end for c in leaves):
+                    return
+                layers.append((cache, None))
+                arrays.extend(a for c in leaves for a in (c.keys, c.values))
+            elif state.get("class_name") in (
+                "ArraysCache",
+                "SizedArraysCache",
+            ) and all(isinstance(a, mx.array) for a in state.get("state") or [None]):
+                layers.append((None, state))
+                arrays.extend(state["state"])
+            else:
+                return
+        self._kept_turn_cache = _KeptTurnCache(
+            tokens=self._token_array(array("q", tokens)),
+            keys=_cache_keys(request),
+            layers=layers,
+            nbytes=sum(a.nbytes for a in arrays),
+        )
+
+    def _kept_turn_cache_serves(self, request: Request) -> bool:
+        """True when ``request`` extends the conversation whose cache is kept."""
+        kept = self._kept_turn_cache
+        if kept is None or request.bypass_prefix_cache:
+            return False
+        end = len(kept.tokens)
+        prompt = request.prompt_token_ids
+        return (
+            len(prompt) > end
+            and self._first_mismatch(prompt, 0, kept.tokens, 0) == end
+            and self._common_key_prefix_len(end, _cache_keys(request), kept.keys) == end
+        )
+
+    def _take_kept_turn_cache(self, cached_tokens: int) -> list[Any] | None:
+        """Release the kept cache; return it when it ends at ``cached_tokens``.
+
+        The caller has checked that the kept cache serves its request.
+        """
+        kept = self._kept_turn_cache
+        self._kept_turn_cache = None
+        if kept is None or cached_tokens != len(kept.tokens):
+            return None
+        handler = CacheTypeRegistry.get_handler_by_class_name("ArraysCache")
+        restored = []
+        for cache, state in kept.layers:
+            if state is None:
+                for leaf in _iter_leaf_caches([cache]):
+                    leaf.trim(leaf.offset - cached_tokens)
+                restored.append(cache)
+            else:
+                restored.append(
+                    handler.reconstruct_cache(
+                        {"states": list(state["state"])},
+                        state.get("meta_state"),
+                        token_count=cached_tokens,
+                    )
+                )
+        return restored
+
     def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
         # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
         prefix_cache = self._prefix_cache_for(request)
@@ -12060,6 +12170,8 @@ class Scheduler:
             return False
         rid = request.request_id
         if rid in self._prefix_cache_prepared:
+            return False
+        if self._kept_turn_cache_serves(request):
             return False
         if rid in self._ssd_prefetches:
             prefetch = self._ssd_prefetches[rid]
@@ -12409,6 +12521,8 @@ class Scheduler:
     ) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
+        if not self._kept_turn_cache_serves(request):
+            self._kept_turn_cache = None
 
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
@@ -12506,11 +12620,14 @@ class Scheduler:
                                 self._guard_v41_replay, request.request_id
                             ),
                         }
-                    reconstructed = prefix_cache.reconstruct_cache(
-                        block_table,
-                        promote_to_hot_cache=not bypass_hot_cache,
-                        **restore_args,
-                    )
+                    reconstructed = self._take_kept_turn_cache(block_table.num_tokens)
+                    kept_turn = reconstructed is not None
+                    if not kept_turn:
+                        reconstructed = prefix_cache.reconstruct_cache(
+                            block_table,
+                            promote_to_hot_cache=not bypass_hot_cache,
+                            **restore_args,
+                        )
                     if reconstructed is None and self._gdn_split_active():
                         retry = self._restore_shared_system_prefix(
                             request, original_tokens, bypass_hot_cache
@@ -12607,10 +12724,11 @@ class Scheduler:
                             f"{len(request.remaining_tokens)} tokens remaining, cache reconstructed"
                         )
                     logger.info(
-                        "Prefix cache restore for %s: source=paged cached=%d "
+                        "Prefix cache restore for %s: source=%s cached=%d "
                         "suffix=%d blocks=%d lookup=%.3fms reconstruct=%.3fms "
                         "promote=%s",
                         request.request_id,
+                        "kept" if kept_turn else "paged",
                         request.cached_tokens,
                         len(request.remaining_tokens),
                         request.shared_prefix_blocks,
@@ -12676,6 +12794,7 @@ class Scheduler:
             request.prefill_resumed_tokens = max(
                 0, request.cached_tokens - request.requeue_reported_cached_tokens
             )
+        self._kept_turn_cache = None
         self._prefix_cache_prepared.add(request.request_id)
 
     def _restore_shared_system_prefix(
@@ -13730,6 +13849,7 @@ class Scheduler:
         if not self._pending_pressure_clear:
             return False
         self._pending_pressure_clear = False
+        self._kept_turn_cache = None
         Scheduler._spill_boundary_snapshots(self)
         return True
 
@@ -13767,6 +13887,7 @@ class Scheduler:
         if self.running or self.prefilling or self.waiting:
             return
         self._pending_reclaim_request = False
+        self._kept_turn_cache = None
         before = self._current_usage_bytes()
         # Wrapped in try-except because this can be the first step after an
         # engine-loop error recovery, when Metal may already be in an error
@@ -15999,6 +16120,7 @@ class Scheduler:
                                 self._extract_cache_states(raw_cache)
                             )
                             if extracted_cache:
+                                request._live_cache = raw_cache
                                 request._extracted_cache = extracted_cache
                                 request._extracted_cache_start = getattr(
                                     raw_cache, "token_start", None
@@ -16095,6 +16217,9 @@ class Scheduler:
         for request_id in finished_ids:
             _mtp_priming.release_request(self.model, request_id)
             request = self.running.get(request_id)
+            live_cache = getattr(request, "_live_cache", None)
+            if live_cache is not None:
+                request._live_cache = None
             finished_drafter = _block_drafter_for(self.model)
             if finished_drafter is not None:
                 keep = request is not None and _can_reuse_drafter_context(request)
@@ -16222,6 +16347,13 @@ class Scheduler:
                                                 boundary_model_config,
                                                 intermediate_snapshots,
                                             ) = boundary_override
+                                            self._keep_turn_cache(
+                                                finished_ids,
+                                                request,
+                                                token_sequence_to_store,
+                                                boundary_cache,
+                                                live_cache,
+                                            )
                                             cache_to_store = (
                                                 self._merge_boundary_with_full_cache(
                                                     boundary_cache,
@@ -17784,6 +17916,7 @@ class Scheduler:
         self._inflight_store_info.clear()
         self._cache_freshness_waits.clear()
         self._ssd_prefetches.clear()
+        self._kept_turn_cache = None
         self._prefix_cache_prepared.clear()
         self.batch_generator = None
         self._current_sampler_params = None
