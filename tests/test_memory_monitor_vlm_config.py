@@ -227,6 +227,31 @@ def test_mistral_large5_chunk_price_leaves_out_the_cached_kv():
     ).prefill_chunks_write_kv_in_place()
 
 
+def test_mistral_large5_affine8_rows_shrink_cached_kv_and_add_one_unpacked_layer():
+    from omlx.memory_monitor import (
+        estimate_mistral_large5_kv_bytes_per_token,
+        make_prefill_memory_profile,
+    )
+
+    text_config = TextConfig(
+        hidden_size=5632,
+        num_key_value_heads=1,
+        hybrid_layer_pattern="M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+    )
+    exact = make_prefill_memory_profile(text_config, compute_dtype_size=2)
+    assert estimate_mistral_large5_kv_bytes_per_token(text_config, 2) == 15_360
+
+    text_config.kv_affine8 = True
+    packed = make_prefill_memory_profile(text_config, compute_dtype_size=2)
+    # 12 sparse layers of two 272-byte rows and 128 two-byte index keys.
+    assert estimate_mistral_large5_kv_bytes_per_token(text_config, 2) == 9_600
+    assert packed.estimate_resident_kv_bytes(300_000) == 300_000 * 9_600
+    # A chunk unpacks one layer's 256-wide keys and values to read them.
+    assert packed.estimate_prefill_transient_bytes(
+        8192, 300_000
+    ) - exact.estimate_prefill_transient_bytes(8192, 300_000) == 300_000 * 1024
+
+
 def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     from omlx.memory_monitor import MemoryMonitor, make_prefill_memory_profile
 

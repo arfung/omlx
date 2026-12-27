@@ -36,6 +36,7 @@ from omlx.patches.ernie5_5 import (
 )
 from omlx.patches.glm_moe_dsa.indexer_nax import max_rows_per_call
 from omlx.patches.mistral_large5.config import TextConfig as MistralLarge5TextConfig
+from omlx.patches.mistral_large5.kv_affine8 import row_width as mistral_large5_row_width
 from omlx.utils.hardware import format_bytes, get_max_working_set_bytes
 
 logger = logging.getLogger(__name__)
@@ -1974,6 +1975,9 @@ class _MistralLarge5PrefillMemoryProfile:
     hidden_size: int
     kv_bytes_per_token: float
     dtype_size: float
+    # One layer's K/V as float vectors, when the cache holds 8-bit rows: a
+    # chunk unpacks a layer's whole cache to read it.
+    unpacked_layer_bytes_per_token: float = 0.0
 
     _FIXED_BYTES = int(1.1 * 1024**3)
     _WIDTHS_PER_TOKEN = 56
@@ -1987,7 +1991,8 @@ class _MistralLarge5PrefillMemoryProfile:
         if query_tokens <= 0:
             return 0
         per_token = self._WIDTHS_PER_TOKEN * self.hidden_size * self.dtype_size
-        return int(self._FIXED_BYTES + query_tokens * per_token)
+        unpacked = max(0, kv_len) * self.unpacked_layer_bytes_per_token
+        return int(self._FIXED_BYTES + query_tokens * per_token + unpacked)
 
 
 def make_prefill_memory_profile(
@@ -2008,8 +2013,12 @@ def make_prefill_memory_profile(
         config, compute_dtype_size
     )
     if kv_bytes_per_token is not None:
+        kv_width = config.num_key_value_heads * (config.head_dim + config.v_head_dim)
         return _MistralLarge5PrefillMemoryProfile(
-            config.hidden_size, kv_bytes_per_token, float(compute_dtype_size)
+            config.hidden_size,
+            kv_bytes_per_token,
+            float(compute_dtype_size),
+            kv_width * compute_dtype_size if config.kv_affine8 else 0.0,
         )
     if is_qwen4_exp_model_type(model_type):
         return _make_qwen4_exp_prefill_memory_profile(
@@ -2225,13 +2234,21 @@ def estimate_mistral_large5_kv_bytes_per_token(
     """Price Mistral 5 sparse MQA K/V plus each indexer's keys-only cache."""
     if not isinstance(config, MistralLarge5TextConfig):
         return None
-    kv_width = config.num_key_value_heads * (config.head_dim + config.v_head_dim)
-    elements = sum(
-        kv_width + config.index_head_dim * spec.has_indexer
-        for spec in config.layer_specs()
-        if not spec.is_linear_attention
+    kv_bytes = (
+        config.num_key_value_heads * (config.head_dim + config.v_head_dim) * dtype_size
     )
-    return float(elements * dtype_size)
+    if config.kv_affine8:
+        kv_bytes = config.num_key_value_heads * (
+            mistral_large5_row_width(config.head_dim)
+            + mistral_large5_row_width(config.v_head_dim)
+        )
+    return float(
+        sum(
+            kv_bytes + config.index_head_dim * spec.has_indexer * dtype_size
+            for spec in config.layer_specs()
+            if not spec.is_linear_attention
+        )
+    )
 
 
 # Per-layer caches that hold recurrent state instead of attention KV.

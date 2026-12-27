@@ -94,6 +94,31 @@ def test_joined_batch_step_matches_each_request_alone(lm, join):
             assert mx.max(mx.abs(got[i : i + 1] - want)).item() < TOL
 
 
+def test_joined_batch_step_packs_each_request_its_own_8bit_rows(monkeypatch):
+    monkeypatch.setattr(rows_cache, "ENABLED", True)
+    mx.random.seed(123)
+    lm = Model(_tiny_config(index_topk=4, head_dim=64)).language_model
+    lm.attach_mtp()
+    lm.configure_mtp(True)
+    lm.configure_kv_affine8(True)
+    mx.eval(lm.parameters())
+    refs = [_prefilled(lm, p) for p in PREFIXES]
+    batch = _patched_merge_caches([_prefilled(lm, p) for p in PREFIXES])
+
+    block = mx.array(BLOCKS, dtype=mx.int32)
+    for width in (1, 3):
+        step = block[:, :width] if width == 1 else block[:, 1:]
+        got = lm(step, cache=batch, return_hidden=width > 1).logits
+        for i, ref in enumerate(refs):
+            want = lm(step[i : i + 1], cache=ref, return_hidden=width > 1).logits
+            # Batched and lone projections differ in the last float bits,
+            # which can move a code by one.
+            assert mx.max(mx.abs(got[i : i + 1] - want)).item() < 0.03
+    (sparse,) = _sparse_layers(batch)
+    assert [row.caches[0].keys.dtype for row in sparse.rows] == [mx.uint8, mx.uint8]
+    assert sparse.offset.tolist() == [len(p) + 4 for p in PREFIXES]
+
+
 @pytest.mark.parametrize("accepted", [[0, 3], [2, 1], [3, 3], [1, 1], [3, 0]])
 def test_rollback_keeps_each_request_its_own_accepted_prefix(lm, accepted):
     batch = _patched_merge_caches([_prefilled(lm, p) for p in PREFIXES])
