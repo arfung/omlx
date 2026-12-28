@@ -3744,7 +3744,7 @@ def _chain_next_drafts(
     )
     n = committed.shape[0]
     narrow = (
-        _draft_candidates_kwargs(model, sampler)
+        _draft_candidates_kwargs(model)
         if coarse is None
         and draft_procs is None
         # A sizer that reads draft confidence needs rows that sum over the vocabulary.
@@ -5030,21 +5030,17 @@ def _takes_candidates(kind: type) -> bool:
     return known
 
 
-def _draft_candidates_kwargs(model, sampler) -> dict:
+def _draft_candidates_kwargs(model) -> dict:
     """``candidates=True`` for a head that can score only its likeliest rows.
 
-    Only where the chain draws each draft from the 64 best tokens under
-    ``min_p``: any draft distribution keeps the output exact, and one that
-    lacks a likely token only costs acceptance.
+    For a draft drawn from the head's logits as they are: any draft
+    distribution keeps the output exact, and one that lacks a likely token
+    only costs acceptance. Not where a processor may move mass to any token.
     """
     lang = _mtp_language_model(model)
     forward = getattr(type(lang), "mtp_forward", None)
-    head = getattr(lang, "lm_head", None)
-    if (
-        head is None
-        or not getattr(forward, "_omlx_draft_candidates", False)
-        or not _takes_candidates(type(model))
-        or not _min_p_eligible(sampler, _head_vocab(head))
+    if not getattr(forward, "_omlx_draft_candidates", False) or not _takes_candidates(
+        type(model)
     ):
         return {}
     return {"candidates": True}

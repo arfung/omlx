@@ -8248,7 +8248,7 @@ def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
     assert state.hist_offset == 2
 
 
-def test_chain_next_drafts_asks_for_candidates_only_under_plain_min_p():
+def test_chain_next_drafts_asks_for_candidates_only_without_processors():
     class Language(nn.Module):
         _omlx_mtp_head_prenorm = True
 
@@ -8318,7 +8318,8 @@ def test_chain_next_drafts_asks_for_candidates_only_under_plain_min_p():
     assert asked(lambda: Adapter(Plain), min_p) == [{}] * 3
     # A wrapper that would not pass the argument on is never handed it.
     assert asked(Narrow, min_p) == [{}] * 3
-    assert asked(Language, top_p) == [{}] * 3
+    assert asked(Language, top_p) == [{"candidates": True}] * 3
+    assert asked(Language, lambda lp: mx.argmax(lp, -1)) == [{"candidates": True}] * 3
     assert asked(Plain, min_p) == [{}] * 3
     # A processor may move mass to any token, so it needs every row.
     shift = [[lambda tokens, logits: logits + 1.0]]
