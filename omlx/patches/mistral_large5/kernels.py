@@ -1499,6 +1499,198 @@ def affine_q4_decode_head(
     )[0]
 
 
+# A draft step only needs the few tokens the draft head rates highest, and exact
+# sampling holds for any draft distribution. So a draft scores the vocabulary with a
+# one-bit copy of the head, and the 4-bit rows are read only for the rows that scan
+# ranks highest; every other token gets -inf. The scan keeps, per group of
+# DRAFT_SCAN_GROUP inputs, one bit a weight (above the group's mean or not) and the
+# means of the two halves.
+DRAFT_SCAN_GROUP = 128
+DRAFT_SCAN_BLOCK = 128
+DRAFT_CANDIDATES = 512
+
+_DRAFT_SCAN = """
+    constexpr uint R = 4;
+    const uint tid = thread_position_in_grid.x;
+    const uint lane = tid & 31u;
+    const uint base = (tid >> 5) * R;
+    const uint vocab = uint(bits_shape[0]);
+    if (base >= vocab) return;
+    const device float4 *x4 = (const device float4 *)x;
+    float acc[R] = {};
+    for (uint p = lane; p < uint(K / 32); p += 32u) {
+        float4 a[8];
+        float4 t = float4(0.f);
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            a[i] = x4[p * 8u + i];
+            t += a[i];
+        }
+        const float total = (t.x + t.y) + (t.z + t.w);
+        const uint g = p / uint(G / 32);
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            const size_t row = size_t(base + r);
+            const uint u = bits[row * uint(K / 32) + p];
+            float4 s = float4(0.f);
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                const uint n = u >> (4u * i);
+                s += select(float4(0.f), a[i], bool4(
+                    (n & 1u) != 0u, (n & 2u) != 0u, (n & 4u) != 0u, (n & 8u) != 0u));
+            }
+            const float picked = (s.x + s.y) + (s.z + s.w);
+            const size_t m = row * uint(2 * K / G) + 2u * g;
+            acc[r] = fma(float(meta[m]), picked, fma(float(meta[m + 1]), total, acc[r]));
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        const float v = simd_sum(acc[r]);
+        if (lane == 0u) out[base + r] = v;
+    }
+"""
+
+# ml5_affine_q4_head_m1_u2 for the rows whose scan score reaches cut[0].
+_AFFINE_Q4_HEAD_GATED = """
+    constexpr uint R = 2;
+    const uint tid = thread_position_in_grid.x;
+    const uint lane = tid & 31u;
+    const uint base = (tid >> 5) * R;
+    const uint vocab = uint(weight_shape[0]);
+    if (base >= vocab) return;
+    const float limit = cut[0];
+    const bool on0 = score[base] >= limit, on1 = score[base + 1] >= limit;
+    if (!(on0 || on1)) {
+        if (lane == 0) {
+            out[base] = -INFINITY;
+            out[base + 1] = -INFINITY;
+        }
+        return;
+    }
+
+    const device uint2 *packed2 = (const device uint2 *)weight;
+    const device float4 *x4 = (const device float4 *)x;
+    float acc[R] = {};
+
+    for (uint p = lane; p < K / 16; p += 32) {
+        const uint g = p >> 2;
+        const uint x_off = p * 4;
+        float4 a0 = x4[x_off + 0];
+        float4 a1 = x4[x_off + 1];
+        float4 a2 = x4[x_off + 2];
+        float4 a3 = x4[x_off + 3];
+        float4 s = (a0 + a1) + (a2 + a3);
+        float sx = (s.x + s.y) + (s.z + s.w);
+
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            size_t row = size_t(base + r);
+            uint2 u = packed2[row * (K / 16) + p];
+            float4 d0, d1, d2, d3;
+            unpack_u4x8(u.x, d0, d1);
+            unpack_u4x8(u.y, d2, d3);
+            float dp = (dot(a0, d0) + dot(a1, d1)) + (dot(a2, d2) + dot(a3, d3));
+            size_t sb = row * (K / 64) + g;
+            acc[r] = fma(float(scales[sb]), dp, fma(float(biases[sb]), sx, acc[r]));
+        }
+    }
+
+    const float v0 = simd_sum(acc[0]);
+    const float v1 = simd_sum(acc[1]);
+    if (lane == 0) {
+        out[base] = on0 ? v0 : -INFINITY;
+        out[base + 1] = on1 ? v1 : -INFINITY;
+    }
+"""
+
+
+def draft_scan_rows(weight: mx.array) -> tuple[mx.array, mx.array]:
+    """The one-bit copy of float rows ``[rows, K]`` that ``draft_scan`` reads.
+
+    Returns the bits, 32 a word, and per group the gap between the mean of the
+    weights above the group's mean and the mean of the rest, then that lower mean.
+    """
+    rows, width = weight.shape
+    group = DRAFT_SCAN_GROUP
+    w = weight.astype(mx.float32).reshape(rows, width // group, group)
+    high = w > mx.mean(w, axis=-1, keepdims=True)
+    count = mx.sum(high.astype(mx.float32), axis=-1)
+    above = mx.sum(mx.where(high, w, 0.0), axis=-1)
+    upper = above / mx.maximum(count, 1.0)
+    lower = (mx.sum(w, axis=-1) - above) / mx.maximum(group - count, 1.0)
+    meta = mx.stack([upper - lower, lower], axis=-1).reshape(rows, -1)
+    place = mx.left_shift(mx.array(1, dtype=mx.uint32), mx.arange(32, dtype=mx.uint32))
+    zero = mx.array(0, dtype=mx.uint32)
+    bits = mx.sum(
+        mx.where(high.reshape(rows, width // 32, 32), place, zero), axis=-1
+    )
+    return bits.astype(mx.uint32), meta.astype(mx.bfloat16)
+
+
+def draft_scan_supported(vocab: int, width: int) -> bool:
+    """Whether ``draft_candidate_head`` serves a head of this shape."""
+    return (
+        width % DRAFT_SCAN_GROUP == 0
+        and width % 512 == 0
+        and vocab % DRAFT_SCAN_BLOCK == 0
+        and vocab // DRAFT_SCAN_BLOCK >= 64
+    )
+
+
+def draft_scan(x: mx.array, bits: mx.array, meta: mx.array) -> mx.array:
+    """Approximate logits ``[vocab]`` of one FP32 row from ``draft_scan_rows``."""
+    vocab = bits.shape[0]
+    kernel = _get_kernel("ml5_draft_scan", ["x", "bits", "meta"], ["out"], _DRAFT_SCAN)
+    return kernel(
+        inputs=[x, bits, meta],
+        template=[("K", x.shape[-1]), ("G", DRAFT_SCAN_GROUP)],
+        grid=((((vocab // 4) * 32 + 63) // 64) * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(vocab,)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def draft_candidate_head(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    bits: mx.array,
+    meta: mx.array,
+) -> mx.array:
+    """One MTP draft row through the 4-bit head, for the scan's best rows only.
+
+    Returns ``[1, 1, vocab]``: what ``affine_q4_decode_head`` gives for every row
+    whose scan score reaches the cut, -inf for the rest. The cut is the
+    ``DRAFT_CANDIDATES``-th largest maximum over blocks of ``DRAFT_SCAN_BLOCK`` rows
+    (a quarter of the blocks in a small vocabulary), so at least that many rows pass,
+    the scan's own best among them.
+    """
+    vocab = weight.shape[0]
+    score = draft_scan(x, bits, meta)
+    blocks = vocab // DRAFT_SCAN_BLOCK
+    rank = min(DRAFT_CANDIDATES, blocks // 4)
+    peaks = mx.sort(mx.max(score.reshape(blocks, DRAFT_SCAN_BLOCK), axis=-1))
+    cut = peaks[blocks - rank : blocks - rank + 1]
+    kernel = _get_kernel(
+        "ml5_affine_q4_head_gated",
+        ["x", "weight", "scales", "biases", "score", "cut"],
+        ["out"],
+        _AFFINE_Q4_HEAD_GATED,
+        header=_AFFINE_Q4_HEADER,
+    )
+    return kernel(
+        inputs=[x, weight, scales, biases, score, cut],
+        template=[("K", x.shape[-1])],
+        grid=((((vocab // 2) * 32 + 63) // 64) * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(1, 1, vocab)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 def clamped_relu2_fast(x: mx.array, clamp_scale: float) -> mx.array:
     """Fused tanh-clamped squared ReLU Metal kernel."""
     total = x.size

@@ -60,8 +60,13 @@ from omlx.patches.mistral_large5.config import (
 )
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
+    DRAFT_SCAN_BLOCK,
+    DRAFT_SCAN_GROUP,
     affine_q4_decode_head,
     clamped_relu2_fast,
+    draft_candidate_head,
+    draft_scan,
+    draft_scan_rows,
     indexer_scores_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
@@ -3094,6 +3099,85 @@ def test_mtp_draft_head_projects_through_q4_copy(
     draft = lm._project_mtp_draft_logits(h)
     assert q4_rows == [2]
     assert draft.shape == (2, 1, 65536)
+
+
+@needs_metal
+def test_draft_scan_scores_rows_from_their_one_bit_copy() -> None:
+    width, vocab = 1024, 8192
+    weight = mx.random.normal((vocab, width), key=mx.random.key(61)) * 0.02
+    bits, meta = draft_scan_rows(weight)
+    assert bits.shape == (vocab, width // 32) and bits.dtype == mx.uint32
+    assert meta.shape == (vocab, 2 * width // DRAFT_SCAN_GROUP)
+
+    # Each weight is one of its group's two means, chosen by its bit.
+    w = np.array(weight).reshape(vocab, -1, DRAFT_SCAN_GROUP)
+    high = w > w.mean(axis=-1, keepdims=True)
+    packed = np.array(bits)[..., None] >> np.arange(32, dtype=np.uint32) & 1
+    assert np.array_equal(packed.reshape(high.shape).astype(bool), high)
+    pair = np.array(meta.astype(mx.float32)).reshape(vocab, -1, 2)
+    copy = pair[..., 1:] + pair[..., :1] * high
+    lower = np.where(high, 0.0, w).sum(-1) / (~high).sum(-1)
+    assert np.allclose(pair[..., 1], lower, rtol=1e-2, atol=1e-4)
+
+    x = mx.random.normal((1, 1, width), key=mx.random.key(62))
+    want = copy.reshape(vocab, width).astype(np.float64) @ np.array(x).reshape(-1)
+    got = np.array(draft_scan(x, bits, meta))
+    assert np.allclose(got, want, rtol=1e-4, atol=1e-4)
+
+
+@needs_metal
+@pytest.mark.parametrize("width", [1024, 5632])
+def test_draft_candidate_head_rescores_the_scan_best_rows(width: int) -> None:
+    vocab = 16384
+    weight = mx.random.normal((vocab, width), key=mx.random.key(63)) * 0.02
+    x = mx.random.normal((1, 1, width), key=mx.random.key(64))
+    # A few rows point along x: the tokens a draft must not lose.
+    planted = mx.array([5, 4097, 9000, 16383])
+    unit = x.reshape(-1) / mx.linalg.norm(x.reshape(-1))
+    weight[planted] = weight[planted] + unit * mx.array([[0.9], [0.6], [0.5], [0.4]])
+    q4 = mx.quantize(weight.astype(mx.bfloat16), group_size=64, bits=4)
+    q4 = (q4[0], q4[1].astype(mx.bfloat16), q4[2].astype(mx.bfloat16))
+    bits, meta = draft_scan_rows(weight)
+
+    got = draft_candidate_head(x, *q4, bits, meta).reshape(-1)
+    whole = affine_q4_decode_head(x, *q4).reshape(-1)
+    kept = mx.isfinite(got)
+    blocks = vocab // DRAFT_SCAN_BLOCK
+    assert blocks // 4 <= kept.sum().item() < vocab // 8
+    # Rescored rows carry the 4-bit head's own values; the rest are -inf.
+    assert mx.array_equal(got, mx.where(kept, whole, -mx.inf)).item()
+    assert kept[planted].all().item()
+    assert mx.argmax(got).item() == mx.argmax(whole).item() == 5
+    # The scan's best rows are all rescored.
+    score = draft_scan(x, bits, meta)
+    best = mx.argsort(-score)[: blocks // 4]
+    assert kept[best].all().item()
+
+
+@needs_metal
+def test_mtp_draft_logits_use_candidates_only_when_asked_for_one_row() -> None:
+    width = 1024
+    lm = Model(_tiny_config()).language_model
+    weight = mx.random.normal((65536, width), key=mx.random.key(65)) * 0.02
+    head = nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=8)
+    head.weight, scales, biases = mx.quantize(weight.astype(mx.bfloat16), 64, 8)
+    head.scales, head.biases = scales.astype(mx.bfloat16), biases.astype(mx.bfloat16)
+    lm.lm_head = head
+    lm.eval()
+
+    h = mx.random.normal((1, 2, width), key=mx.random.key(66)).astype(mx.bfloat16)
+    both = lm._project_mtp_draft_logits(h)
+    assert mx.isfinite(both).all().item()
+    assert mx.isfinite(lm._project_mtp_draft_logits(h[:, :1])).all().item()
+    assert mx.isfinite(lm._project_mtp_draft_logits(h, candidates=True)).all().item()
+    one = lm._project_mtp_draft_logits(h[:, :1], candidates=True)
+    assert one.shape == (1, 1, 65536)
+    kept = mx.isfinite(one)
+    assert 128 <= kept.sum().item() < 65536 // 8
+    q4 = lm._get_mtp_draft_lm_head()
+    whole = affine_q4_decode_head(h[:, :1].astype(mx.float32), *q4)
+    assert mx.array_equal(one, mx.where(kept, whole, -mx.inf)).item()
+    assert mx.argmax(one).item() == mx.argmax(whole).item()
 
 
 def test_batched_rollback_ragged_accepted_matches_serial() -> None:

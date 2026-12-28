@@ -22,6 +22,9 @@ from .kernels import (
     affine_decode_head,
     affine_q4_decode_head,
     decode_exact_linear,
+    draft_candidate_head,
+    draft_scan_rows,
+    draft_scan_supported,
     wide_read2_rms_norm,
 )
 from .moe import (
@@ -489,6 +492,7 @@ class LanguageModel(nn.Module):
             and mx.default_device() == mx.gpu
         ):
             object.__setattr__(self, "_mtp_draft_lm_head", (head, None))
+            object.__setattr__(self, "_mtp_draft_scan", None)
             return None
 
         vocab = head.weight.shape[0]
@@ -496,6 +500,8 @@ class LanguageModel(nn.Module):
         w_chunks: list[mx.array] = []
         s_chunks: list[mx.array] = []
         b_chunks: list[mx.array] = []
+        scan = draft_scan_supported(vocab, head.scales.shape[1] * head.group_size)
+        scan_chunks: list[tuple[mx.array, mx.array]] = []
         for start in range(0, vocab, chunk_rows):
             end = min(start + chunk_rows, vocab)
             weight = mx.dequantize(
@@ -511,15 +517,28 @@ class LanguageModel(nn.Module):
             w_chunks.append(wq_c)
             s_chunks.append(sc_c)
             b_chunks.append(bi_c)
+            if scan:
+                scan_chunks.append(draft_scan_rows(weight))
+                mx.eval(scan_chunks[-1])
         wq = mx.concatenate(w_chunks, axis=0)
         scales = mx.concatenate(s_chunks, axis=0)
         biases = mx.concatenate(b_chunks, axis=0)
         mx.eval(wq, scales, biases)
         bundle = (wq, scales, biases)
+        scan_rows = None
+        if scan:
+            scan_rows = tuple(
+                mx.concatenate([chunk[i] for chunk in scan_chunks], axis=0)
+                for i in range(2)
+            )
+            mx.eval(scan_rows)
+        object.__setattr__(self, "_mtp_draft_scan", scan_rows)
         object.__setattr__(self, "_mtp_draft_lm_head", (head, bundle))
         return bundle
 
-    def _project_mtp_draft_logits(self, h: mx.array) -> mx.array:
+    def _project_mtp_draft_logits(
+        self, h: mx.array, candidates: bool = False
+    ) -> mx.array:
         if (
             not self.training
             and h.ndim == 3
@@ -529,6 +548,12 @@ class LanguageModel(nn.Module):
             draft_head = self._get_mtp_draft_lm_head()
             if draft_head is not None and draft_head[1].shape[1] * 64 == h.shape[2]:
                 x = h.astype(mx.float32).reshape(1, -1, h.shape[2])
+                scan = self.__dict__.get("_mtp_draft_scan")
+                if candidates and x.shape[1] == 1 and scan is not None:
+                    # Only the rows a one-bit scan ranks highest; -inf elsewhere.
+                    return draft_candidate_head(x, *draft_head, *scan).reshape(
+                        *h.shape[:2], -1
+                    )
                 return affine_q4_decode_head(x, *draft_head).reshape(*h.shape[:2], -1)
         return self._project_logits(h)
 
@@ -539,8 +564,14 @@ class LanguageModel(nn.Module):
         cache: list[Any] | None = None,
         return_hidden: bool = False,
         logits_keep: int = 0,
+        candidates: bool = False,
     ) -> Any:
-        """Run one sequential MTP draft step and project logits via shared lm_head."""
+        """Run one sequential MTP draft step and project logits via shared lm_head.
+
+        ``candidates`` lets a one-row step score only the head's likeliest rows
+        and return ``-inf`` for the rest. A caller that samples the draft from
+        a few top tokens asks for it; one that masks or reweights logits must not.
+        """
         if "mtp" not in self:
             raise RuntimeError("mtp_forward called without attached MTP module")
         out_h = self.mtp(h, input_ids, self.model.embed_tokens, cache)
@@ -549,8 +580,10 @@ class LanguageModel(nn.Module):
             if logits_keep and out_h.shape[1] > logits_keep
             else out_h
         )
-        logits = self._project_mtp_draft_logits(logits_src)
+        logits = self._project_mtp_draft_logits(logits_src, candidates)
         return (logits, out_h) if return_hidden else logits
+
+    mtp_forward._omlx_draft_candidates = True
 
     def rollback_speculative_cache(
         self,
