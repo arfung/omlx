@@ -22,7 +22,7 @@ from tokenizers.models import WordLevel
 
 from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
-from omlx.api.thinking import ThinkingParser, prompt_opens_thinking
+from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels import moe_staging

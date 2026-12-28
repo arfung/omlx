@@ -643,12 +643,6 @@ class EnginePool:
     def _mistral5_compaction_saving(
         entry: EngineEntry, runtime_settings: object
     ) -> int:
-        """Bytes the Mistral Large 5 loader frees by packing zero expert channels.
-
-        The loader packs MXFP4 routed experts when ``compact_experts`` is on
-        (the default), the checkpoint qualifies and the GPU has the NAX
-        kernels, but not when experts stream from disk.
-        """
         if (
             entry.config_model_type != "mistral_large5"
             or not getattr(runtime_settings, "compact_experts", True)

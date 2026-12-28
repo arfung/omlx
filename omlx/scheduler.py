@@ -809,8 +809,6 @@ class _RegisteredRow(NamedTuple):
 
 _UID_ROW_REGISTRY_MAX = 4096
 _QWEN4_WIDE_PREFILL_STEP = 8192
-# NemoChonk on tensor units: 8192-token chunks prefill 11-14% faster than 2048
-# (more rows per expert), 16384 no faster, for about 15 GiB more transient memory.
 _MISTRAL5_WIDE_PREFILL_STEP = 8192
 # Keyed by (id(model), uid): mlx-lm's BatchGenerator numbers uids per
 # instance starting at 0, so two engines serving concurrently (or an engine
