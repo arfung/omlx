@@ -812,9 +812,6 @@ _QWEN4_WIDE_PREFILL_STEP = 8192
 # NemoChonk on tensor units: 8192-token chunks prefill 11-14% faster than 2048
 # (more rows per expert), 16384 no faster, for about 15 GiB more transient memory.
 _MISTRAL5_WIDE_PREFILL_STEP = 8192
-# A NemoChonk chunk pays one pass over the expert weights (about 0.24 s) whatever
-# its length, so the 0.5 s contended chunk spends a third of its time on it.
-_MISTRAL5_CONTENDED_PREFILL_CHUNK = 4096
 # Keyed by (id(model), uid): mlx-lm's BatchGenerator numbers uids per
 # instance starting at 0, so two engines serving concurrently (or an engine
 # reload) produce colliding uid sequences. The model object is the one
@@ -2837,12 +2834,6 @@ class Scheduler:
         # prefill step changes cache-ON from one forward into multiple forwards.
         self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
         self._qwen4_wide_prefill_step = self._detect_qwen4_wide_prefill_step()
-        self._contended_prefill_floor = (
-            _MISTRAL5_CONTENDED_PREFILL_CHUNK
-            if self._qwen4_wide_prefill_step == _MISTRAL5_WIDE_PREFILL_STEP
-            and self._model_type_name() == "mistral_large5"
-            else 0
-        )
         self._mistral_offload_step = 0
         if (
             self.config.moe_offload_active
@@ -3999,14 +3990,6 @@ class Scheduler:
         except Exception:
             logger.debug("qwen3_5 prefill floor probe failed", exc_info=True)
         return 0
-
-    def _model_type_name(self) -> str:
-        model_type = str(getattr(self.model, "model_type", "") or "")
-        if not model_type:
-            model_type = str(
-                getattr(getattr(self.model, "config", None), "model_type", "") or ""
-            )
-        return model_type
 
     def _detect_qwen4_wide_prefill_step(self) -> int:
         try:
@@ -7350,17 +7333,15 @@ class Scheduler:
 
     def _contended_chunk_size(self) -> int:
         """Chunk size used while a decode contends with this prefill."""
-        floor = getattr(self, "_contended_prefill_floor", 0)
         tps = self._prefill_tps_best
         if tps and tps > 0.0:
             cap = int(_DECODE_STALL_TARGET_MS / 1000.0 * tps)
             cap = (cap // _CONTENDED_CHUNK_GRID) * _CONTENDED_CHUNK_GRID
             return max(
-                floor,
                 _CONTENDED_CHUNK_FLOOR,
                 min(cap, self.config.prefill_step_size),
             )
-        return max(floor, _CONTENDED_PREFILL_CHUNK)
+        return _CONTENDED_PREFILL_CHUNK
 
     def _prefill_hold_deadline(self) -> float:
         """Effective hold deadline: own deadline or the shared one.
