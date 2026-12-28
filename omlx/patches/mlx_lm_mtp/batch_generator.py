@@ -3743,6 +3743,14 @@ def _chain_next_drafts(
         else None
     )
     n = committed.shape[0]
+    narrow = (
+        _draft_candidates_kwargs(model, sampler)
+        if coarse is None
+        and draft_procs is None
+        # A sizer that reads draft confidence needs rows that sum over the vocabulary.
+        and not getattr(state.depth_sizer, "reads", False)
+        else {}
+    )
     if coarse is None:
         logits, head_hidden = model.mtp_forward(
             hidden_rows,
@@ -3750,6 +3758,7 @@ def _chain_next_drafts(
             state.mtp_cache,
             return_hidden=True,
             logits_keep=1,
+            **narrow,
         )
     else:
         logits = None
@@ -3817,6 +3826,7 @@ def _chain_next_drafts(
                 tok.reshape(1, 1),
                 chain_cache,
                 return_hidden=True,
+                **narrow,
             )
         else:
             source, head_hidden = coarse.hidden(h, tok.reshape(1, 1), chain_cache)
@@ -5001,6 +5011,43 @@ def _min_p_eligible(sampler, vocab: int) -> bool:
         and float(getattr(sampler, "xtc_probability", 0.0) or 0.0) <= 0.0
         and getattr(sampler, "_mtp_sampling_logits", None) is not None
     )
+
+
+_TAKES_CANDIDATES: dict[type, bool] = {}
+
+
+def _takes_candidates(kind: type) -> bool:
+    """Whether ``kind.mtp_forward`` accepts, or passes on, ``candidates``."""
+    known = _TAKES_CANDIDATES.get(kind)
+    if known is None:
+        try:
+            params = inspect.signature(kind.mtp_forward).parameters.values()
+        except (AttributeError, TypeError, ValueError):
+            params = ()
+        known = _TAKES_CANDIDATES[kind] = any(
+            p.name == "candidates" or p.kind is p.VAR_KEYWORD for p in params
+        )
+    return known
+
+
+def _draft_candidates_kwargs(model, sampler) -> dict:
+    """``candidates=True`` for a head that can score only its likeliest rows.
+
+    Only where the chain draws each draft from the 64 best tokens under
+    ``min_p``: any draft distribution keeps the output exact, and one that
+    lacks a likely token only costs acceptance.
+    """
+    lang = _mtp_language_model(model)
+    forward = getattr(type(lang), "mtp_forward", None)
+    head = getattr(lang, "lm_head", None)
+    if (
+        head is None
+        or not getattr(forward, "_omlx_draft_candidates", False)
+        or not _takes_candidates(type(model))
+        or not _min_p_eligible(sampler, _head_vocab(head))
+    ):
+        return {}
+    return {"candidates": True}
 
 
 def _min_p_support(samplers, logits):
