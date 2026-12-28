@@ -193,7 +193,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             next_topk = shared_topk_idx
         else:
-            if self._omlx_rows and rows_cache.ENABLED and type(cache) is CacheList:
+            if self._omlx_rows and type(cache) is CacheList:
                 # This request's cache joins a batch as a row, not as padded arrays.
                 rows_cache.mark(cache)
             mixer_out, next_topk = self.self_attn(
@@ -395,11 +395,9 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_multi_request = active
         self._omlx_mtp_batch_rollback = active
         self._omlx_mtp_head_hidden_normed = True
-        # Concurrent requests keep their sparse caches as rows (rows_cache);
-        # OMLX_ML5_BATCH_MTP=0 falls back to upstream's padded batch layers.
-        rows = active and rows_cache.ENABLED
+        # Requests that draft together keep their sparse-layer caches as rows.
         for layer in self.model.layers:
-            layer._omlx_rows = rows
+            layer._omlx_rows = active
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)

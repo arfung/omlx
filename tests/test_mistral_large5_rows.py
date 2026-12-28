@@ -6,7 +6,6 @@ import pytest
 from mlx_lm.models.cache import CacheList
 from test_mistral_large5 import _tiny_config
 
-from omlx.patches.mistral_large5 import rows_cache
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.rows_cache import SparseRows
 from omlx.patches.mlx_lm_mtp.batch_generator import _merge_row_caches
@@ -18,8 +17,7 @@ TOL = 1e-4
 
 
 @pytest.fixture
-def lm(monkeypatch):
-    monkeypatch.setattr(rows_cache, "ENABLED", True)
+def lm():
     mx.random.seed(123)
     model = Model(_tiny_config(index_topk=4)).language_model
     model.attach_mtp()
@@ -53,15 +51,8 @@ def test_lightning_mtp_turns_batch_drafting_on(lm):
     assert not any(hasattr(c, "_omlx_rows") for c in _prefilled(lm, PREFIXES[0]))
 
 
-@pytest.mark.parametrize("mtp", [True, False])
-def test_off_switch_or_no_mtp_leaves_batches_padded(monkeypatch, mtp):
-    monkeypatch.setattr(rows_cache, "ENABLED", mtp is False)
-    mx.random.seed(123)
-    lm = Model(_tiny_config(index_topk=4)).language_model
-    lm.attach_mtp()
-    lm.configure_mtp(mtp)
-    # With the switch off, upstream's padded batch layers still draft together.
-    assert lm._omlx_mtp_multi_request is bool(mtp)
+def test_without_lightning_mtp_batches_stay_padded(lm):
+    lm.configure_mtp(False)
     caches = [_prefilled(lm, p) for p in PREFIXES]
     assert not any(hasattr(c, "_omlx_rows") for c in caches[0])
     merged = _patched_merge_caches(caches)
@@ -94,8 +85,7 @@ def test_joined_batch_step_matches_each_request_alone(lm, join):
             assert mx.max(mx.abs(got[i : i + 1] - want)).item() < TOL
 
 
-def test_joined_batch_step_packs_each_request_its_own_8bit_rows(monkeypatch):
-    monkeypatch.setattr(rows_cache, "ENABLED", True)
+def test_joined_batch_step_packs_each_request_its_own_8bit_rows():
     mx.random.seed(123)
     lm = Model(_tiny_config(index_topk=4, head_dim=64)).language_model
     lm.attach_mtp()
@@ -155,10 +145,10 @@ def test_filter_extract_and_late_join(lm):
     assert mx.max(mx.abs(lm(tok, cache=one).logits - lm(tok, cache=ref).logits)).item() < TOL
 
 
-def test_a_padded_batch_layer_is_split_into_rows(lm, monkeypatch):
-    monkeypatch.setattr(rows_cache, "ENABLED", False)
+def test_a_padded_batch_layer_is_split_into_rows(lm):
+    lm.configure_mtp(False)
     padded = _patched_merge_caches([_prefilled(lm, p) for p in PREFIXES])
-    monkeypatch.setattr(rows_cache, "ENABLED", True)
+    lm.configure_mtp(True)
     late = _prefilled(lm, [9, 8, 7])
     batch = [_extend_cache_layer(a, b) for a, b in zip(padded, late)]
     sparse = _sparse_layers(batch)

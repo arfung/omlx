@@ -14,20 +14,14 @@ request's row costs and a rollback is a per-request ``trim``. A request's
 cache never changes type: what the prompt cache stores and restores is still a
 plain ``CacheList``.
 
-Used whenever Lightning MTP is active for the model, as for the other models
-that draft for concurrent requests. ``OMLX_ML5_BATCH_MTP=0`` turns it off.
+Used whenever Lightning MTP is active for the model (``configure_mtp``).
 """
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import mlx.core as mx
-
-# On whenever Lightning MTP is active, like the other models that draft for
-# concurrent requests. OMLX_ML5_BATCH_MTP=0 turns it off.
-ENABLED = os.environ.get("OMLX_ML5_BATCH_MTP", "1") != "0"
 
 
 class SparseRows:
