@@ -10,7 +10,7 @@ from . import exact
 
 _state = local()
 # Rows of one request's short verify block.
-MAX_ROWS = 6
+MAX_ROWS = 8
 
 
 def set_armed(flag: bool) -> None:

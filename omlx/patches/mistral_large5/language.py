@@ -19,12 +19,12 @@ from ..moe_verify_gather import ExpertReads
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import (
+    DRAFT_SCAN_BLOCK,
     affine_decode_head,
     affine_q4_decode_head,
     decode_exact_linear,
     draft_candidate_head,
     draft_scan_rows,
-    draft_scan_supported,
     wide_read2_rms_norm,
 )
 from .moe import (
@@ -278,7 +278,11 @@ class MistralLarge5Model(nn.Module):
             mx.expand_dims(h, axis=-2),
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
-        if expert_batch_step:
+        if expert_batch_step and all(
+            hasattr(layer.mlp.switch_mlp, "prefill")
+            for layer in self.layers
+            if layer.spec.is_moe
+        ):
             return self._wide_prefill(streams, layer_caches, expert_batch_step)
 
         fa_mask: Any | None = None
@@ -521,15 +525,13 @@ class LanguageModel(nn.Module):
         return bundle
 
     def _get_mtp_draft_scan(self, width: int) -> tuple[mx.array, mx.array] | None:
-        """The head's one-bit copy for ``draft_candidate_head``, built on first use."""
         head = self.lm_head
         cached = self.__dict__.get("_mtp_draft_scan")
         if cached is not None and cached[0] is head:
             return cached[1]
         scan = None
         if (
-            head is not None
-            and type(head) is nn.QuantizedLinear
+            type(head) is nn.QuantizedLinear
             and head.mode == "affine"
             and head.bits == 8
             and head.group_size == 64
@@ -540,11 +542,12 @@ class LanguageModel(nn.Module):
             and head.weight.dtype == mx.uint32
             and head.scales.dtype == head.biases.dtype == mx.bfloat16
             and "bias" not in head
-            and draft_scan_supported(head.weight.shape[0], width)
+            and width % 512 == 0
+            and head.weight.shape[0] % DRAFT_SCAN_BLOCK == 0
         ):
             chunks = []
-            for start in range(0, head.weight.shape[0], 32768):
-                rows = slice(start, start + 32768)
+            for start in range(0, head.weight.shape[0], 4096):
+                rows = slice(start, start + 4096)
                 weight = mx.dequantize(
                     head.weight[rows],
                     head.scales[rows],
@@ -575,7 +578,6 @@ class LanguageModel(nn.Module):
             if candidates:
                 scan = self._get_mtp_draft_scan(h.shape[2])
                 if scan is not None:
-                    # Only the rows a one-bit scan ranks highest; -inf elsewhere.
                     head = self.lm_head
                     x = h.astype(mx.float32).reshape(1, -1, h.shape[2])
                     return draft_candidate_head(

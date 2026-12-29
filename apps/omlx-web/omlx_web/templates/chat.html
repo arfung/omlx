@@ -7,6 +7,7 @@
 <script src="/admin/static/js/purify.min.js"></script>
 <script src="/admin/static/js/marked.umd.js"></script>
 <script src="/admin/static/js/marked-highlight.umd.js"></script>
+<script src="/admin/static/js/markdown_html.js"></script>
 <script src="/admin/static/js/markdown_math.js"></script>
 
 <!-- Code highlighting -->
@@ -2809,8 +2810,12 @@
     // Configure marked.js
     marked.use({
         breaks: true,
-        gfm: true
+        gfm: true,
+        tokenizer: {
+            del: src => src.startsWith('~~') ? false : undefined
+        }
     });
+    marked.use(OmlxMarkdownHtml);
     marked.use(OmlxMarkdownMath);
 
     if (typeof markedHighlight !== 'undefined') {
@@ -7629,19 +7634,23 @@
 
         const newContent = this.editContent.trim();
         const editImages = [...this.editImages];
+        const original = session.messages[index].content;
+        const editFiles = Array.isArray(original)
+            ? original.filter(p => p.type === 'file' && p.file?.file_data)
+            : [];
 
         // Remove all messages from this index onwards
         session.messages = session.messages.slice(0, index);
         this.messages = session.messages;
         this.scheduleEnhanceMessages();
 
-        // Build message content, preserving images
         let content;
-        if (editImages.length > 0) {
+        if (editImages.length > 0 || editFiles.length > 0) {
             content = [];
             for (const img of editImages) {
                 content.push({ type: 'image_url', image_url: { url: img } });
             }
+            content.push(...editFiles);
             content.push({ type: 'text', text: newContent });
         } else {
             content = newContent;

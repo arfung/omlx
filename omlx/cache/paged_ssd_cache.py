@@ -55,7 +55,11 @@ try:
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_unflatten
 
+    from ..custom_kernels.quant_matmul import fast as _quant_fast
+    from ..utils.metal_sync import _mx_buffer_access_lock
+
     HAS_MLX = True
+    _HAS_NATIVE_TENSOR_BYTES = _quant_fast.has_symbol("extract_tensors_bytes")
 except ImportError:
     HAS_MLX = False
     mx = None
@@ -460,7 +464,6 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("a8-prefill-1")
-    # Set by Mistral Large 5's configure_kv_affine8: K/V blocks hold 8-bit rows.
     if any(getattr(module, "kv_affine8", False) for module in modules):
         revisions.add("kv-affine8-1")
     return ",".join(sorted(revisions)) or None
@@ -984,7 +987,9 @@ _ST_DTYPE_TO_NP = {
 }
 
 
-def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
+def _extract_tensor_bytes(
+    arr: mx.array, *, destination: memoryview | None = None
+) -> tuple[bytes | memoryview, str, list[int]]:
     """Extract raw bytes from an mx.array.
 
     Materialize the array at this last-mile boundary before touching the
@@ -1009,14 +1014,20 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     if arr.dtype == mx.bfloat16:
         u16 = arr.view(mx.uint16)
         mx.eval(u16)
-        raw = bytes(memoryview(u16))
+        source = memoryview(u16)
     else:
-        raw = bytes(memoryview(arr))
-    return raw, dtype_str, shape
+        source = memoryview(arr)
+    if destination is None:
+        return bytes(source), dtype_str, shape
+    if source.nbytes and source.c_contiguous:
+        destination[:] = source.cast("B")
+    else:
+        destination[:] = source.tobytes()
+    return destination.toreadonly(), dtype_str, shape
 
 
 def _restore_tensor_from_bytes(
-    raw: bytes, dtype_str: str, shape: list[int]
+    raw: bytes | memoryview, dtype_str: str, shape: list[int]
 ) -> mx.array:
     """Restore an mx.array from raw bytes extracted by _extract_tensor_bytes.
 
@@ -1036,6 +1047,26 @@ def _restore_tensor_from_bytes(
     if dtype_str == "BF16":
         arr = arr.view(mx.bfloat16)
     return arr.reshape(shape)
+
+
+def _extract_tensors_bytes(
+    arrays: dict[str, mx.array],
+) -> dict[str, tuple[bytes, str, list[int]]]:
+    values = list(arrays.values())
+    with _mx_buffer_access_lock:
+        if _HAS_NATIVE_TENSOR_BYTES:
+            raws = _quant_fast.extract_tensors_bytes(values)
+        else:
+            views = [
+                arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
+                for arr in values
+            ]
+            mx.eval(*views)
+            raws = [bytes(memoryview(view)) for view in views]
+    return {
+        name: (raw, _MX_TO_ST_DTYPE[arr.dtype], list(arr.shape))
+        for (name, arr), raw in zip(arrays.items(), raws)
+    }
 
 
 def _fsync_parent_dir(path: str | Path) -> None:
@@ -1074,7 +1105,7 @@ def _unique_tmp_path(file_path: Path) -> Path:
 
 def _write_safetensors_no_mx(
     path: str,
-    tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+    tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
     metadata: dict[str, str] | None = None,
 ) -> int:
     """Write a safetensors file without any mx/Metal API calls.
@@ -2382,11 +2413,12 @@ class PagedSSDCacheManager(CacheManager):
         Returns True when the entry was retained, False on failure.
         """
         try:
-            promoted_raw = {}
-            for name, arr in arrays.items():
-                promoted_raw[name] = (
-                    (b"", "", []) if arr is None else _extract_tensor_bytes(arr)
+            promoted_raw = dict.fromkeys(arrays, (b"", "", []))
+            promoted_raw.update(
+                _extract_tensors_bytes(
+                    {name: arr for name, arr in arrays.items() if arr is not None}
                 )
+            )
             entry = {
                 "tensors_raw": promoted_raw,
                 "file_metadata": (
@@ -4020,16 +4052,7 @@ class PagedSSDCacheManager(CacheManager):
             # Merge CacheList sub_count metadata
             metadata.update(cache_list_meta)
 
-            # Last-mile materialization happens in _extract_tensor_bytes.
-            # scheduler._cleanup_finished still pre-dispatches real KV arrays,
-            # but store_cache creates additional lazy slices, clones, and
-            # placeholders here after that collection step. Evaluate those
-            # derived arrays before memoryview() so the buffer protocol never
-            # becomes the first MLX eval site on the store-cache worker thread.
-            # Race history: #978/#1040/#1106/#1437/#1558.
-            tensors_raw = {}
-            for name, arr in arrays.items():
-                tensors_raw[name] = _extract_tensor_bytes(arr)
+            tensors_raw = _extract_tensors_bytes(arrays)
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +

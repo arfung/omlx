@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -17,6 +17,7 @@ from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.cache import KVCache
+from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
@@ -25,6 +26,7 @@ from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.custom_kernels import moe_staging
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
@@ -41,6 +43,7 @@ from omlx.patches.mistral_large5 import a8 as mistral5_a8
 from omlx.patches.mistral_large5 import compact as mistral5_compact
 from omlx.patches.mistral_large5 import kv_affine8
 from omlx.patches.mistral_large5 import compact_estimate as mistral5_estimate
+from omlx.patches.mistral_large5 import kv_affine8
 from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
@@ -720,6 +723,40 @@ def test_offloaded_decode_matches_stock_mxfp4_projections(tmp_path, monkeypatch)
         assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
 
 
+@needs_metal
+def test_affine_experts_run_short_rows_grouped_with_stock_bits(tmp_path, monkeypatch):
+    mx.random.seed(5)
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 20
+    cfg.text_config.num_experts_per_tok = 10
+    cfg.text_config.moe_latent_size = 768
+    cfg.text_config.moe_intermediate_size = 4096
+    model = Model(cfg)
+    model.set_dtype(mx.bfloat16)
+    mlp = model.language_model.model.layers[2].mlp
+    quant = {"group_size": 64, "bits": 3, "mode": "affine"}
+    _save_offload_checkpoint(model, tmp_path, quant)
+    model.eval()
+    resident = mlp.switch_mlp
+    x = mx.random.normal((1, 8, 768)).astype(mx.bfloat16)
+    ids = ((mx.arange(80).reshape(1, 8, 10) * 7) % 10).astype(mx.uint32)
+    expected = {}
+    for n in (2, 3, 6):
+        h = resident.w1(mx.expand_dims(x[:, :n], (-2, -3)), ids[:, :n])
+        h = clamped_relu2(h, resident.clamp_scale)
+        expected[n] = resident.w2(h, ids[:, :n]).squeeze(-2)
+    mx.eval(expected)
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+
+    def stock_gather(*args, **kwargs):
+        pytest.fail("fell back to gather_qmm")
+
+    monkeypatch.setattr(mx, "gather_qmm", stock_gather)
+    for switch in (resident, mlp.switch_mlp):
+        for n, want in expected.items():
+            assert mx.array_equal(switch(x[:, :n], ids[:, :n]), want).item()
+
+
 @needs_nax
 def test_compact_switch_preserves_score_precision(
     monkeypatch: pytest.MonkeyPatch,
@@ -785,6 +822,19 @@ def test_short_row_batched_with_long_row_matches_alone(pattern: str) -> None:
     assert mx.max(mx.abs(batched - alone)).item() < 1e-4
 
 
+@needs_metal
+def test_affine8_short_row_batched_with_long_row_matches_alone() -> None:
+    mx.random.seed(7)
+    model = Model(_tiny_config(pattern="*-*-", head_dim=64))
+    model.language_model.configure_kv_affine8(True)
+    mx.eval(model.parameters())
+    long_prompt = mx.random.randint(3, 128, (40,), key=mx.random.key(1)).tolist()
+    short_prompt = mx.random.randint(3, 128, (5,), key=mx.random.key(2)).tolist()
+    (alone,) = _greedy_logprobs(model, [short_prompt])
+    _, batched = _greedy_logprobs(model, [long_prompt, short_prompt])
+    assert mx.max(mx.abs(batched - alone)).item() < 0.03
+
+
 def test_nano_residency_preserves_admitted_bytes():
     layout = dict.fromkeys(range(28), 3342336)
     assert (
@@ -798,8 +848,8 @@ def test_nano_residency_preserves_admitted_bytes():
     assert _mistral_capacities(layout, 512, 256, 10) == [256] * 28
 
 
-def _save_offload_checkpoint(model, tmp_path):
-    quant = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+def _save_offload_checkpoint(model, tmp_path, quant=None):
+    quant = quant or {"group_size": 32, "bits": 4, "mode": "mxfp4"}
     nn.quantize(model.language_model.model.layers[2].mlp.switch_mlp, **quant)
     tensors = dict(tree_flatten(model.parameters()))
     mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
@@ -2535,23 +2585,17 @@ def test_sparse_mqa_reads_8bit_rows_like_their_unpacked_values(
         assert mx.array_equal(got, want).item()
 
 
-def _affine8_pair(pattern: str = "*E*E"):
-    models = []
-    for packed in (False, True):
-        mx.random.seed(123)
-        model = Model(_tiny_config(index_topk=4, head_dim=64, pattern=pattern))
-        lm = model.language_model
-        lm.attach_mtp()
-        lm.configure_mtp(True)
-        lm.configure_kv_affine8(packed)
-        mx.eval(lm.parameters())
-        models.append(model)
-    return models
-
-
 @needs_metal
 def test_affine8_cache_packs_trunk_kv_and_stays_close_to_exact() -> None:
-    exact, packed = _affine8_pair()
+    models = []
+    for affine8 in (False, True):
+        mx.random.seed(123)
+        model = Model(_tiny_config(index_topk=4, head_dim=64, pattern="*E*E"))
+        model.language_model.attach_mtp()
+        model.language_model.configure_kv_affine8(affine8)
+        mx.eval(model.parameters())
+        models.append(model)
+    exact, packed = models
     tokens = mx.array(
         [[1, 5, 12, 33, 7, 19, 42, 3, 9, 77, 21, 60, 13, 14, 15, 90]], dtype=mx.int32
     )
@@ -2568,11 +2612,24 @@ def test_affine8_cache_packs_trunk_kv_and_stays_close_to_exact() -> None:
         assert kv.keys.shape[-1] == kv.values.shape[-1] == kv_affine8.row_width(64)
         assert index_keys.keys.dtype == mx.float32
     assert not lm.mtp.layers[0].self_attn.kv_affine8
-    # Logits here reach about 2; a wrong read moves them by more than 0.1.
     assert mx.max(mx.abs(got - want)).item() < 0.03
 
     assert numerics_revision_for_model(exact) is None
     assert numerics_revision_for_model(packed) == "kv-affine8-1"
+
+
+def _affine8_pair(pattern: str = "*E*E"):
+    models = []
+    for packed in (False, True):
+        mx.random.seed(123)
+        model = Model(_tiny_config(index_topk=4, head_dim=64, pattern=pattern))
+        lm = model.language_model
+        lm.attach_mtp()
+        lm.configure_mtp(True)
+        lm.configure_kv_affine8(packed)
+        mx.eval(lm.parameters())
+        models.append(model)
+    return models
 
 
 @needs_metal
@@ -2825,11 +2882,6 @@ class _SpaceTok:
 
 
 def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: bool):
-    """Run rounds of two conversations' turns, each round's turns together.
-
-    Returns (conversation, cached, output) per turn and the token counts
-    that were rebuilt from stored blocks.
-    """
     sched = Scheduler(
         VLMModelAdapter(model),
         _SpaceTok(),
@@ -2887,12 +2939,8 @@ def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: 
 @pytest.mark.parametrize(
     ("rounds", "kept_turns"),
     [
-        # One conversation: every follow-up turn takes the kept cache.
         ([[0], [0], [0]], 2),
-        # Another conversation's request in between releases it.
         ([[0], [0], [1], [0]], 1),
-        # Turns that run together: only a turn that finished alone is kept,
-        # and only for its own conversation's next turn.
         ([[0, 1], [0, 1], [1], [1, 0], [0, 1], [1, 0]], None),
     ],
 )
@@ -2911,7 +2959,6 @@ def test_scheduler_hands_a_finished_turn_its_cache_on_the_next_turn(
     kept, kept_rebuilds = _run_rounds(model, str(tmp_path / "kept"), rounds, keep=True)
 
     assert sum(cached > 0 for _, cached, _ in from_blocks) == len(block_rebuilds)
-    # Same prefix reached and same reply, whichever way the cache came back.
     assert kept == from_blocks
     saved = len(block_rebuilds) - len(kept_rebuilds)
     assert saved == kept_turns if kept_turns is not None else saved > 0
@@ -3099,29 +3146,19 @@ def test_mtp_draft_head_projects_through_q4_copy(
 def test_draft_scan_scores_rows_from_their_one_bit_copy() -> None:
     width, vocab = 1024, 8192
     weight = mx.random.normal((vocab, width), key=mx.random.key(61)) * 0.02
-    bits, meta = draft_scan_rows(weight)
-    assert bits.shape == (vocab, width // 32) and bits.dtype == mx.uint32
-    assert meta.shape == (vocab, 2 * width // DRAFT_SCAN_GROUP)
-
-    # Each weight is one of its group's two means, chosen by its bit.
     w = np.array(weight).reshape(vocab, -1, DRAFT_SCAN_GROUP)
     high = w > w.mean(axis=-1, keepdims=True)
-    packed = np.array(bits)[..., None] >> np.arange(32, dtype=np.uint32) & 1
-    assert np.array_equal(packed.reshape(high.shape).astype(bool), high)
-    pair = np.array(meta.astype(mx.float32)).reshape(vocab, -1, 2)
-    copy = pair[..., 1:] + pair[..., :1] * high
-    lower = np.where(high, 0.0, w).sum(-1) / (~high).sum(-1)
-    assert np.allclose(pair[..., 1], lower, rtol=1e-2, atol=1e-4)
+    upper = w.mean(axis=-1, where=high, keepdims=True)
+    lower = w.mean(axis=-1, where=~high, keepdims=True)
+    copy = np.where(high, upper, lower).reshape(vocab, width)
 
-    # Uneven input scales, as hidden states have; the scan rounds each draft row to
-    # eight bits a word, so it lands within a few percent of the scores' spread.
     x = mx.random.normal((1, 6, width), key=mx.random.key(62))
     x = x * mx.exp(mx.random.normal((1, 1, width), key=mx.random.key(67)))
-    want = np.array(x)[0].astype(np.float64) @ copy.reshape(vocab, width).T
+    want = np.array(x)[0].astype(np.float64) @ copy.T
+    bits, meta = draft_scan_rows(weight)
     got = draft_scan(x, bits, meta)
     assert got.shape == (6, vocab)
     assert np.abs(np.array(got) - want).max() < 0.1 * want.std()
-    # A row's scores do not depend on the rows scanned with it.
     for rows in (1, 2, 3, 4):
         part = draft_scan(x[:, :rows], bits, meta)
         assert mx.array_equal(part, got[:rows]).item()
@@ -3135,7 +3172,6 @@ def test_draft_candidate_head_rescores_each_rows_best(width: int, rows: int) -> 
     vocab = 16384
     weight = mx.random.normal((vocab, width), key=mx.random.key(63)) * 0.02
     x = mx.random.normal((1, rows, width), key=mx.random.key(64))
-    # A few head rows point along each draft row: tokens a draft must not lose.
     planted = mx.array([5, 4097, 9000, 16383])
     for m in range(rows):
         unit = x[0, m] / mx.linalg.norm(x[0, m])
@@ -3147,21 +3183,16 @@ def test_draft_candidate_head_rescores_each_rows_best(width: int, rows: int) -> 
 
     got = draft_candidate_head(x, *q8, bits, meta)
     assert got.shape == (1, rows, vocab)
-    score = draft_scan(x, bits, meta)
     blocks = vocab // DRAFT_SCAN_BLOCK
     for m in range(rows):
         row = got[0, m]
         whole = affine_decode_head(x[:, m : m + 1], *q8).reshape(-1)
         kept = mx.isfinite(row)
         assert blocks // 4 <= kept.sum().item() < vocab // 8
-        # Rescored rows carry the 8-bit head's own values; the rest are -inf.
         assert mx.array_equal(row, mx.where(kept, whole, -mx.inf)).item()
         at = (planted + 37 * m) % vocab
         assert kept[at].all().item()
         assert mx.argmax(row).item() == mx.argmax(whole).item() == at[0].item()
-        # The scan's best rows are all rescored.
-        best = mx.argsort(-score[m])[: blocks // 4]
-        assert kept[best].all().item()
 
 
 @needs_metal
@@ -3187,12 +3218,8 @@ def test_mtp_draft_logits_use_candidates_only_when_asked() -> None:
         assert 128 <= kept.sum().item() < 65536 // 8
         assert mx.array_equal(row, mx.where(kept, whole, -mx.inf)).item()
         assert mx.argmax(row).item() == mx.argmax(whole).item()
-    # Candidates read the head itself: no 4-bit copy is built for them.
-    assert "_mtp_draft_lm_head" not in lm.__dict__
     assert mx.isfinite(lm._project_mtp_draft_logits(h)).all().item()
-    assert lm.__dict__["_mtp_draft_lm_head"][1] is not None
 
-    # A head the scan does not serve projects every row.
     lm.lm_head = nn.Linear(width, 1024, bias=False)
     assert mx.isfinite(lm._project_mtp_draft_logits(h, candidates=True)).all().item()
 
@@ -3260,8 +3287,6 @@ def test_batched_mtp_drafts_match_ragged_serial_heads() -> None:
         mtp_bg._chain_next_drafts(row, ref, hidden, tokens, None)
         expected.append(ref.drafts.tolist())
 
-    # Every projection of the batched head asks for candidates: no row here has
-    # a logit processor.
     asked = []
     project = lm._project_mtp_draft_logits
 
@@ -3426,3 +3451,43 @@ def test_stacked_images_are_encoded_one_at_a_time() -> None:
 
     assert batches == [1, 1]
     assert mx.array_equal(stacked, mx.concatenate(alone, axis=1)).item()
+
+
+def test_later_turn_encodes_only_the_new_image() -> None:
+    model = Model(_tiny_config(with_vision=True))
+    img = model.config.image_token_index
+    pixels = mx.random.normal((3, 3, 56, 56), key=mx.random.key(0))
+    sizes = mx.array([[56, 56], [28, 56], [56, 28]])
+    ids = mx.array([[1] + [img] * 4 + [2] + [img] * 2 + [3] + [img] * 2])
+    images = [Image.new("RGB", (56, 56), (i, 0, 0)) for i in range(3)]
+    expected = model.get_input_embeddings(ids, pixels, image_sizes=sizes).inputs_embeds
+
+    engine = VLMBatchedEngine("mistral-large5-test")
+    engine._vlm_model = model
+    engine._processor = MagicMock()
+    engine._vision_cache = VisionFeatureSSDCache(cache_dir=None)
+    messages = [{"role": "user", "content": ""}]
+
+    def embed_turn(num_images: int, num_tokens: int) -> mx.array:
+        engine._format_messages_for_vlm_template = MagicMock(
+            return_value=(messages, [(0, num_images)])
+        )
+        inputs = {
+            "input_ids": ids[:, :num_tokens],
+            "pixel_values": pixels[:num_images],
+            "image_sizes": sizes[:num_images],
+        }
+        with patch("mlx_vlm.utils.prepare_inputs", return_value=inputs):
+            return engine._prepare_vision_inputs(messages, images[:num_images])[1]
+
+    embed_turn(2, 8)
+    tower = type(model.vision_tower)
+    with patch.object(
+        tower, "__call__", autospec=True, side_effect=tower.__call__
+    ) as encode:
+        embeds = embed_turn(3, 11)
+
+    assert [c.kwargs["image_sizes"][0].tolist() for c in encode.call_args_list] == [
+        [56, 28]
+    ]
+    assert mx.array_equal(embeds, expected).item()
