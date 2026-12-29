@@ -15,6 +15,7 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from ..inkling2.kernels import route_topk
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
+from .column_down import ColumnDown
 from .config import TextConfig
 from .kernels import (
     SHARED_READ_ROWS,
@@ -128,7 +129,7 @@ def _can_share_reads(x, indices, w1, w2):
             and w.output_dims % 2 == 0
             and w.weight.dtype == mx.uint32
             and w.scales.dtype == mx.uint8
-            for w in (w1, w2)
+            for w in ((w1,) if type(w2) is ColumnDown else (w1, w2))
         )
     )
 
@@ -172,7 +173,10 @@ class SwitchClampedReLU2MLP(nn.Module):
             h = mxfp4_shared_relu2(
                 x.reshape(-1, x.shape[-1]), w.weight, w.scales, ids, self.clamp_scale
             )
-            y = mxfp4_shared_down(h, self.w2.weight, self.w2.scales, ids)
+            if type(self.w2) is ColumnDown:
+                y = self.w2.sparse(h, ids)
+            else:
+                y = mxfp4_shared_down(h, self.w2.weight, self.w2.scales, ids)
             return sum_slots(y, indices, scores) if weighted_sum else y
         do_sort = not fused and _sort_experts(indices)
         idx = indices
