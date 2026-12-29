@@ -16,6 +16,7 @@ from .compact import (
     RESTORE_MIN_TOKENS,
     CompactSwitch,
     pack_available,
+    prepare_columns,
     prepare_compaction,
 )
 from .config import ModelConfig
@@ -94,7 +95,8 @@ def load(
     ``compact_experts`` (on by default, as upstream) drops the routed expert
     channels that are exactly zero (see ``compact``). The outputs stay the same;
     the original weights load when it is off or the checkpoint, device or kernel
-    check does not allow it.
+    check does not allow it. The packed banks store their down-projection
+    column-major (see ``column_down``).
     """
     del kwargs
     model_path = Path(path)
@@ -131,6 +133,15 @@ def load(
             )
         if not checked_plans:
             pending = {}
+    columns = bool(pending)
+    if columns:
+        try:
+            columns = prepare_columns(checked_plans)
+        except (RuntimeError, ValueError) as exc:
+            logger.warning("Column-major MXFP4 check failed: %s", exc)
+            columns = False
+        if not columns:
+            logger.warning("Routed down-projections keep the row-major layout")
     if candidates and not pending and not lazy:
         logger.warning(
             "Expert compaction is on but this device cannot pack the experts; "
@@ -152,7 +163,8 @@ def load(
             weights[key] = values[key]
         del values
         if pending:
-            packed.update(pack_available(weights, pending))
+            options = {"columns": True} if columns else {}
+            packed.update(pack_available(weights, pending, **options))
 
     if mtp_requested and has_mtp_weights:
         model.language_model.attach_mtp()
@@ -162,10 +174,17 @@ def load(
     for index, tensors in packed.items():
         switch = model.language_model.model.layers[index].mlp.switch_mlp
         switch.w1.weight, switch.w1.scales, switch.w2.weight = tensors[:3]
+        switch.w2.scales = tensors[3]
     model.load_weights(list(weights.items()), strict=True)
     for index, tensors in packed.items():
         mlp = model.language_model.model.layers[index].mlp
-        mlp.switch_mlp = CompactSwitch(mlp.switch_mlp, *tensors[4:], checked_plans)
+        # A packed bank says by its shape whether its down-projection is column-major.
+        mlp.switch_mlp = CompactSwitch(
+            mlp.switch_mlp, *tensors[4:], checked_plans, tensors[2].ndim == 2
+        )
+    column_layers = sum(t[2].ndim == 2 for t in packed.values())
+    if column_layers:
+        logger.info("Column-major routed down-projections in %d layers", column_layers)
     if packed:
         language = model.language_model
         workspace = 512 * 7168 * (2 * 192 * 4 + 48)
