@@ -62,11 +62,7 @@ def chain_caches(mtp: Any, cache: list[Any] | None) -> list[ChainTail] | None:
         return None
     for layer in layers:
         attn = getattr(layer, "self_attn", None)
-        if (
-            type(attn) is not MistralSparseMQAAttention
-            or attn.indexer is None
-            or attn.kv_affine8
-        ):
+        if type(attn) is not MistralSparseMQAAttention or attn.indexer is None:
             return None
     if not all(type(c) is KVCache and c.keys is not None for c in cache):
         return None
