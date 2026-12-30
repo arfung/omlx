@@ -413,14 +413,11 @@ class MistralSparseMQAAttention(nn.Module):
             tail_at = mx.maximum(idx_1 - n_base, 0)[:, :, None]
 
             def pick(base, tail):
-                rows = mx.where(
+                return mx.where(
                     in_base,
                     mx.take_along_axis(base.squeeze(1), base_at, axis=1),
                     mx.take_along_axis(tail.squeeze(1), tail_at, axis=1),
                 )[:, None, :, :]
-                if rows.dtype == mx.uint8:
-                    rows = kv_affine8.unpack(rows, queries.dtype)
-                return rows
 
             output = mx.fast.scaled_dot_product_attention(
                 queries,
@@ -521,9 +518,8 @@ class MistralSparseMQAAttention(nn.Module):
             and q_len == 1
             and type(kv_cache) is ChainTail
             and type(idx_cache) is ChainTail
+            and not self.kv_affine8
         ):
-            if self.kv_affine8:
-                keys, values = kv_affine8.pack(keys), kv_affine8.pack(values)
             return self._chain_step(x, queries, keys, values, kv_cache, idx_cache)
 
         if kv_cache is not None:
