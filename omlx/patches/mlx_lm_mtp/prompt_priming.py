@@ -1047,68 +1047,28 @@ def retain_batch_head_history(batch, owner):
             folded=state.hist_offset,
             expected_offset=offset,
             deferred_pairs=[],
-            **_target_fields(getattr(state, "history_target", None)),
         )
         registry.uids[uid] = (ctx, None)
 
 
-def _target_fields(target: Optional[HistoryTarget]) -> dict:
-    """Context fields that let a resumed head keep publishing boundary history.
+def retain_parked_head_history(model, uid, mtp_cache, folded, pending_hidden, cache):
+    """Keep a parked singleton's committed head history for its re-entry probe.
 
-    ``take_primed`` rebuilds the request's :class:`HistoryTarget` from them,
-    so a head handed to ordinary decode and back still snapshots the block
-    boundaries its reply crosses.
-    """
-    if not isinstance(target, HistoryTarget):
-        return {}
-    return dict(
-        prefix_cache=target.prefix_cache,
-        prompt_tokens=target.prompt_tokens,
-        extra_keys=target.extra_keys,
-        extra_key_token_start=target.extra_key_token_start,
-        extra_key_ranges=target.extra_key_ranges,
-    )
-
-
-def retain_parked_head_history(
-    model,
-    uid,
-    mtp_cache,
-    folded,
-    pending_hidden,
-    cache,
-    history_target=None,
-    fail_closed=False,
-):
-    """Keep a singleton's committed head history across a handoff to ordinary decode.
-
-    A park handoff feeds the last committed token: ``pending_hidden`` is its
-    head input, so the next ordinary decode token continues the same
-    timeline. A late-join handoff leaves that token outside the target cache
-    as the ordinary step's next input, and ``mtp_cache`` already holds its
-    pair: ``pending_hidden`` is None and the step only sets it, as after a
-    batch handoff. ``history_target`` keeps the resumed head publishing block
-    boundaries; with ``fail_closed`` a broken timeline drops the history
-    instead of stopping decode. Returns whether the history was kept.
+    ``pending_hidden`` is the head input of the token the park handoff just
+    fed, so the next ordinary decode token continues the same timeline.
     """
     host, registry = _owned(model, create=True)
     anchor = _anchor(cache)
     if registry is None or _dspark(host) or anchor is None or uid in registry.uids:
-        return False
-    offset = anchor.offset
-    if not mtp_cache or offset is None or not 0 < folded <= offset:
-        return False
+        return
     ctx = _PrimeCtx(
         mtp_cache=mtp_cache,
         pending_hidden=pending_hidden,
         folded=folded,
-        expected_offset=offset,
+        expected_offset=anchor.offset,
         deferred_pairs=[],
-        decode_deferred=fail_closed,
-        **_target_fields(history_target),
     )
     registry.uids[uid] = (ctx, None)
-    return True
 
 
 # Deferred decode pairs fold once this many have collected, in one head
