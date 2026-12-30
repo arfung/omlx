@@ -14,8 +14,9 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
-from . import kv_affine8, mtp_chain, rows_cache
 from ..moe_verify_gather import ExpertReads
+from ..qwen35_verify_sdpa_split import ChainKVCache
+from . import kv_affine8, rows_cache
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import (
@@ -618,15 +619,12 @@ class LanguageModel(nn.Module):
 
     mtp_forward._omlx_draft_candidates = True
 
-    def mtp_chain_caches(self, cache: list[Any] | None) -> list[Any] | None:
-        """Head caches for a draft chain: its rows stay in short tails.
-
-        The generator trims chain rows after each cycle, so they never need
-        to reach the head's cache, and writing them there copies it.
-        """
-        if "mtp" not in self:
+    def mtp_chain_caches(self, cache: list[KVCache]) -> list[ChainKVCache] | None:
+        """Return tails that keep draft-chain rows out of the head cache."""
+        indexer = self.mtp.layers[0].self_attn.indexer
+        if indexer is None or cache[0].offset < indexer.index_topk:
             return None
-        return mtp_chain.chain_caches(self.mtp, cache)
+        return [ChainKVCache(c) for c in cache]
 
     def rollback_speculative_cache(
         self,
