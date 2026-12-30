@@ -399,6 +399,137 @@ class TestMtpBoundaryCommit:
         else:
             assert calls == []
 
+    @pytest.mark.parametrize("drafts, boundary_emit", [(3, False), (1, True)])
+    def test_shared_verify_row_on_boundary_publishes_head_history(
+        self, monkeypatch, drafts, boundary_emit
+    ):
+        """A batch row verified in a shared forward publishes its own head
+        history when its commit reaches a block boundary: the verify ending on
+        it, or the boundary token materialized after a full accept."""
+        import mlx.core as mx
+
+        from omlx.patches.mlx_lm_mtp import batch_generator as bg
+
+        calls = []
+
+        def publish(target, tokens, mtp_cache, pending, head_len=None):
+            calls.append((target, list(tokens), head_len))
+            return True
+
+        monkeypatch.setattr(bg._prompt_priming, "publish_decode_boundary", publish)
+        monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: hidden)
+        monkeypatch.setattr(bg, "_mtp_head_trim_to", lambda *_: None)
+        monkeypatch.setattr(bg, "_clear_rollback", lambda _cache: None)
+
+        def chain(gen_batch, state, hidden, committed, prev_buf, **kwargs):
+            state.hist_offset += int(committed.shape[0])
+
+        monkeypatch.setattr(bg, "_chain_next_drafts", chain)
+        row_cache = SimpleNamespace(offset=2 + drafts + 1)
+        shared = [row_cache]
+        extracted = []
+
+        def extract(index):
+            extracted.append(index)
+            return row_cache
+
+        def boundary_forward(_model, inputs, cache, **_kwargs):
+            row_cache.offset += 1
+            logits = mx.where(mx.arange(32) == 21, 0.0, -100.0)[None, None]
+            return logits, mx.zeros((1, 1, 8)), None, None
+
+        monkeypatch.setattr(bg, "_call_backbone_captured", boundary_forward)
+        draft_ids = list(range(1, drafts + 1))
+        targets = draft_ids + [20]
+        logits = mx.array(
+            [[[0.0 if v == t else -100.0 for v in range(32)] for t in targets]]
+        )
+        state = bg._MtpState(
+            uid=6,
+            chain=True,
+            depth=drafts,
+            mtp_cache=[object()],
+            # One committed pair before the cycle: history from position 0.
+            hist_offset=1,
+            next_main=mx.array([15], dtype=mx.uint32),
+            drafts=mx.array(draft_ids, dtype=mx.uint32),
+            draft_lps=[mx.zeros((32,)) for _ in draft_ids],
+        )
+        state.history_target = "row-target"
+
+        def greedy(lp):
+            return mx.argmax(lp, axis=-1).astype(mx.uint32)
+
+        row = SimpleNamespace(
+            model=SimpleNamespace(_omlx_mtp_commit_align=4),
+            uids=[6],
+            prompt_cache=shared,
+            tokens=[[0, 1]],
+            samplers=[None],
+            fallback_sampler=greedy,
+            logits_processors=[],
+            _token_context=[],
+            max_tokens=[1000],
+            _num_tokens=[0],
+            _matchers=[SimpleNamespace(advance=lambda token: False)],
+        )
+        # The shared forward's verify rows, its acceptance resolved in one
+        # host transfer, and a deferred commit, as _advance_group runs them.
+        accepted, finish = bg._run_verify_cycle_chain(
+            row,
+            state,
+            verify_result=(logits, mx.zeros((1, drafts + 1, 8)), None, None),
+            commit_cache=lambda _accepted: (
+                [extract(0)] if state.boundary_emit_pending else shared
+            ),
+            defer_commit=True,
+            draft_jobs=None,
+            greedy_result=[min(drafts, 2)] + targets + draft_ids,
+        )
+        finish()
+
+        assert accepted == min(drafts, 2)
+        assert extracted == ([0] if boundary_emit else [])
+        # Two emitted tokens and the commit reach the 4-token boundary, with
+        # every pair before the boundary token in the head.
+        through = [0, 1, 1, 20] if boundary_emit else [0, 1, 1, 2]
+        assert calls == [("row-target", through, 3)]
+
+    def test_batched_head_steps_aside_for_a_row_near_a_boundary(self):
+        """Rows whose next commit can reach a block boundary leave the batched
+        head path, so their per-request head cycle publishes the boundary."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import KVCache
+
+        from omlx.patches.mlx_lm_mtp import batch_generator as bg
+        from omlx.patches.mlx_lm_mtp import batched_head
+
+        def make(uid, emitted):
+            state = bg._MtpState(
+                uid=uid,
+                chain=True,
+                depth=2,
+                mtp_cache=[KVCache()],
+                drafts=mx.array([1, 2], dtype=mx.uint32),
+            )
+            row = SimpleNamespace(tokens=[list(range(emitted))], logits_processors=[[]])
+            return 0, row, state
+
+        def batch_for(rows):
+            owner = bg._MtpBatchState(states={s.uid: s for _, _, s in rows})
+            model = SimpleNamespace(
+                _language_model=SimpleNamespace(_omlx_mtp_batch_rollback=True),
+                _omlx_mtp_commit_align=8,
+            )
+            for _, row, _ in rows:
+                row.model = model
+            return SimpleNamespace(model=model, _omlx_mtp_batch_state=owner)
+
+        far = [make(1, 1), make(2, 2)]
+        assert batched_head.eligible(batch_for(far), far)
+        near = [make(1, 1), make(2, 5)]  # 3 tokens to the 8-token boundary
+        assert not batched_head.eligible(batch_for(near), near)
+
     def test_accepted_drafts_report_target_rows(self, monkeypatch):
         _, state, _ = self._run_full_accept_cycle(monkeypatch, emitted=2, drafts=2)
 
@@ -1755,6 +1886,141 @@ class TestBatchGeneratorDispatch:
         assert batch._omlx_mtp_state is state
         assert batch._next_tokens.tolist() == [999]
         assert backbone_calls == []
+
+    @pytest.mark.parametrize("queued", [True, False])
+    def test_late_join_handoff_keeps_head_history_and_boundary_key(
+        self, monkeypatch, queued
+    ):
+        """The merged batch resumes the head and its boundary-snapshot key."""
+        import mlx.core as mx
+
+        lp = mx.zeros((8,))
+        bg, batch, state, _ = self._make_handoff_batch(
+            monkeypatch,
+            queue_entries=[(42, lp, "verify")] if queued else [],
+            next_main=mx.array([7], dtype=mx.uint32),
+        )
+        head = [object()]
+        state.chain = True
+        state.head_history_primed = True
+        state.mtp_cache = head
+        state.hist_offset = 4
+        state.history_target = "target"
+        trims, kept = [], []
+        monkeypatch.setattr(bg, "_mtp_head_trim_to", lambda c, n: trims.append((c, n)))
+        monkeypatch.setattr(bg, "_dspark_host", lambda _model: None)
+        monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: "pending")
+
+        def keep(model, uid, mtp_cache, folded, pending, cache, **kwargs):
+            kept.append((uid, mtp_cache, folded, pending, cache, kwargs))
+            return True
+
+        monkeypatch.setattr(bg._prompt_priming, "retain_parked_head_history", keep)
+        monkeypatch.setattr(
+            bg,
+            "_call_backbone_captured",
+            lambda model, inputs, cache, **_: (
+                mx.where(mx.arange(8) == 5, 10.0, -10.0)[None, None],
+                mx.zeros((1, 1, 8)),
+                None,
+                None,
+            ),
+        )
+
+        assert bg._handoff_mtp_for_late_join(batch, state) is True
+        assert trims == [(head, 4)]
+        # A queued token is the next ordinary input, its pair already in the
+        # head; otherwise the handoff fed next_main and passes its head input.
+        assert kept == [
+            (
+                7,
+                head,
+                4,
+                None if queued else "pending",
+                batch.prompt_cache,
+                {"history_target": "target", "fail_closed": True},
+            )
+        ]
+        assert batch._next_tokens.tolist() == ([42] if queued else [5])
+        assert not hasattr(batch, "_omlx_mtp_state")
+
+    @pytest.mark.parametrize("queued", [True, False])
+    def test_late_join_handoff_survives_a_failed_head_retention(
+        self, monkeypatch, queued
+    ):
+        import mlx.core as mx
+
+        lp = mx.zeros((8,))
+        bg, batch, state, _ = self._make_handoff_batch(
+            monkeypatch,
+            queue_entries=[(42, lp, "verify")] if queued else [],
+            next_main=mx.array([7], dtype=mx.uint32),
+        )
+        state.chain = True
+        state.head_history_primed = True
+        state.mtp_cache = [object()]
+        state.hist_offset = 4
+        monkeypatch.setattr(bg, "_mtp_head_trim_to", lambda *_: None)
+        monkeypatch.setattr(bg, "_dspark_host", lambda _model: None)
+        monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: hidden)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("retention failed")
+
+        monkeypatch.setattr(bg._prompt_priming, "retain_parked_head_history", broken)
+        monkeypatch.setattr(
+            bg,
+            "_call_backbone_captured",
+            lambda model, inputs, cache, **_: (
+                mx.where(mx.arange(8) == 5, 10.0, -10.0)[None, None],
+                mx.zeros((1, 1, 8)),
+                None,
+                None,
+            ),
+        )
+        monkeypatch.setattr(
+            bg,
+            "_reconcile_mtp_to_standard",
+            lambda *_: pytest.fail("a dropped head history must not rebuild the cache"),
+        )
+
+        assert bg._handoff_mtp_for_late_join(batch, state) is True
+        assert batch._next_tokens.tolist() == ([42] if queued else [5])
+        assert not hasattr(batch, "_omlx_mtp_state")
+
+    def test_park_handoff_keeps_the_boundary_key(self, monkeypatch):
+        import mlx.core as mx
+
+        bg, batch, state, _ = self._make_handoff_batch(
+            monkeypatch, queue_entries=[], next_main=mx.array([7], dtype=mx.uint32)
+        )
+        state.chain = True
+        state.head_history_primed = True
+        state.mtp_cache = [object()]
+        state.hist_offset = 4
+        state.history_target = "target"
+        kept = []
+        monkeypatch.setattr(bg, "_mtp_head_trim_to", lambda *_: None)
+        monkeypatch.setattr(bg, "_dspark_host", lambda _model: None)
+        monkeypatch.setattr(bg, "_head_input", lambda _model, hidden: "pending")
+        monkeypatch.setattr(
+            bg._prompt_priming,
+            "retain_parked_head_history",
+            lambda *args, **kwargs: kept.append((args[4], kwargs)) or True,
+        )
+        monkeypatch.setattr(
+            bg,
+            "_call_backbone_captured",
+            lambda model, inputs, cache, **_: (
+                mx.where(mx.arange(8) == 5, 10.0, -10.0)[None, None],
+                mx.zeros((1, 1, 8)),
+                None,
+                None,
+            ),
+        )
+
+        assert bg._feed_next_main_to_standard(batch, state, retain_head=True)
+        assert kept == [("pending", {"history_target": "target", "fail_closed": False})]
 
     @pytest.mark.parametrize(
         "handoff", ["_handoff_mtp_for_late_join", "_park_mtp_to_standard"]
