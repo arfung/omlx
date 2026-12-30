@@ -6554,7 +6554,7 @@ class Scheduler:
                 )
                 if added <= 0:
                     continue
-                mx.eval(_grow_kv_capacity(c, capacity))
+                mx.eval(grow_kv_capacity(c, capacity))
                 _sync_and_clear_cache(self._stream)
                 grown += 1
         if grown:
