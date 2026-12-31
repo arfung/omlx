@@ -8235,17 +8235,25 @@ class Scheduler:
             # The helper left; this chunk is planned locally below.
 
         # Clamp to the next block boundary so boundary snapshots fire exactly.
+        cache_tokens = state.base_size + state.tokens_processed
+        span = remaining
         if state.boundary_enabled and state.block_size > 0:
-            n = clamp_prefill_chunk_to_boundary(
-                n,
-                cache_tokens=state.base_size + state.tokens_processed,
-                block_size=state.block_size,
+            span = clamp_prefill_chunk_to_boundary(
+                span, cache_tokens=cache_tokens, block_size=state.block_size
             )
         # Stop once more at each tail position so its state is captured.
-        cache_tokens = state.base_size + state.tokens_processed
         for stop_at in (state.system_at, state.tail_at):
             if stop_at is not None and cache_tokens < stop_at:
-                n = min(n, stop_at - cache_tokens)
+                span = min(span, stop_at - cache_tokens)
+        if (
+            limit is None
+            and n % _CONTENDED_CHUNK_GRID == 0
+            and Scheduler._decode_yields_in_chunk(self)
+        ):
+            # Equal shares keep each forward as small as their count allows;
+            # Mistral Large 5 runs forwards of up to 4,096 tokens faster.
+            n = spread_throttled_chunk(n, span, _CONTENDED_CHUNK_GRID)
+        n = min(n, span)
 
         # Adaptive throttle — see _adaptive_chunk_size docstring. Raises
         # if even prefill_min_chunk_tokens would exceed the cap; #1405
@@ -8253,7 +8261,6 @@ class Scheduler:
         # convert that into a finish_reason="error" output for the client.
         # Chunked prefill is text-only (VLM never builds _PrefillState).
         qwen4_accounting = Scheduler._qwen4_prefill_accounting_enabled(self)
-        cache_tokens = state.base_size + state.tokens_processed
 
         def qwen4_route(query_tokens: int) -> bool:
             return qwen4_accounting and self._qwen4_text_gathered_pricing(
