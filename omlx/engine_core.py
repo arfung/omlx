@@ -468,6 +468,8 @@ class EngineCore:
         self._task: Optional[asyncio.Task] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._wake_event: Optional[asyncio.Event] = None
+        # Decode steps that run inside a prefill chunk stream through here.
+        self.scheduler._mid_step_output_sink = self._deliver_mid_step_outputs
         self._start_time: Optional[float] = None
         self._steps_executed = 0
 
@@ -557,6 +559,50 @@ class EngineCore:
             request.first_text_released = True
         return True
 
+    def _deliver_mid_step_outputs(self, outputs: list) -> bool:
+        """Hand outputs produced inside a scheduler step to the event loop.
+
+        Runs on the MLX executor thread. Returns False when no loop can take
+        them; the scheduler then keeps them for the step's own output.
+        """
+        loop = self._loop
+        if loop is None or not self._running:
+            return False
+        try:
+            loop.call_soon_threadsafe(self._distribute_outputs, outputs)
+        except RuntimeError:
+            return False
+        return True
+
+    def _distribute_outputs(self, outputs: list) -> None:
+        """Put request outputs into their collectors. Runs on the loop thread."""
+        collectors = self._output_collectors
+        states = self._stream_states
+        # Optimized: skip stream_interval check when interval=1
+        use_simple_streaming = self.config.stream_interval == 1
+        for req_output in outputs:
+            rid = req_output.request_id
+            collector = collectors.get(rid)
+
+            if collector is not None:
+                if use_simple_streaming:
+                    collector.put(req_output)
+                else:
+                    state = states.get(rid)
+                    if state and state.should_send(
+                        req_output.completion_tokens,
+                        req_output.finished,
+                    ):
+                        collector.put(req_output)
+                        state.mark_sent(req_output.completion_tokens)
+
+            if req_output.finished:
+                self._mark_request_finished(rid)
+                # Cleanup normally happens in the consumer
+                # (stream_outputs()/generate()); collectors left
+                # behind by a disconnected client are swept by
+                # _reap_orphaned_collectors() via _finished_at.
+
     def _step_burst(self) -> list:
         """Run scheduler.step() several times in one executor hand-off.
 
@@ -623,8 +669,6 @@ class EngineCore:
         loop = asyncio.get_running_loop()
 
         step_interval = self.config.step_interval
-        stream_interval = self.config.stream_interval
-        use_simple_streaming = stream_interval == 1
 
         while self._running:
             try:
@@ -648,8 +692,6 @@ class EngineCore:
                     # more decode tokens per burst). collector.put() runs on the
                     # loop thread, keeping the asyncio.Event signalling
                     # thread-safe and per-token streaming intact.
-                    collectors = self._output_collectors
-                    states = self._stream_states
                     eviction_request = None
                     distributed = False
 
@@ -664,30 +706,7 @@ class EngineCore:
                         if not outputs:
                             continue
                         distributed = True
-
-                        for req_output in outputs:
-                            rid = req_output.request_id
-                            collector = collectors.get(rid)
-
-                            if collector is not None:
-                                # Optimized: skip stream_interval check when interval=1
-                                if use_simple_streaming:
-                                    collector.put(req_output)
-                                else:
-                                    state = states.get(rid)
-                                    if state and state.should_send(
-                                        req_output.completion_tokens,
-                                        req_output.finished,
-                                    ):
-                                        collector.put(req_output)
-                                        state.mark_sent(req_output.completion_tokens)
-
-                            if req_output.finished:
-                                self._mark_request_finished(rid)
-                                # Cleanup normally happens in the consumer
-                                # (stream_outputs()/generate()); collectors left
-                                # behind by a disconnected client are swept by
-                                # _reap_orphaned_collectors() via _finished_at.
+                        self._distribute_outputs(outputs)
 
                     if burst_error is not None:
                         raise burst_error

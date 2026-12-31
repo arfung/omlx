@@ -1322,6 +1322,44 @@ class TestEngineCoreAbortAllRequests:
                 engine.close()
 
     @pytest.mark.asyncio
+    async def test_outputs_made_inside_a_step_reach_collectors_at_once(
+        self, mock_model, mock_tokenizer
+    ):
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+            sink = engine.scheduler._mid_step_output_sink
+            token = RequestOutput(request_id="r", new_text="a", completion_tokens=1)
+            # No loop yet: the scheduler keeps the outputs for the step.
+            assert sink([token]) is False
+
+            try:
+                await engine.start()
+                engine.scheduler.has_requests = lambda: False
+                request_id = await engine.add_request(prompt="Hello")
+                token.request_id = request_id
+                last = RequestOutput(
+                    request_id=request_id,
+                    new_text="b",
+                    completion_tokens=2,
+                    finished=True,
+                    finish_reason="stop",
+                )
+                # The scheduler calls the sink on the MLX thread, mid-step.
+                loop = asyncio.get_running_loop()
+                assert await loop.run_in_executor(None, sink, [token, last]) is True
+                await asyncio.sleep(0)
+
+                collector = engine._output_collectors[request_id]
+                assert collector.get_nowait() is not None
+                assert engine._finished_events[request_id].is_set()
+            finally:
+                await engine.stop()
+                engine.close()
+            assert sink([token]) is False
+
+    @pytest.mark.asyncio
     async def test_abort_all_requests_keeps_request_that_finished_generating(
         self, mock_model, mock_tokenizer
     ):
