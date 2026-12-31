@@ -8254,10 +8254,11 @@ class Scheduler:
         if (
             limit is None
             and n % _CONTENDED_CHUNK_GRID == 0
+            and span <= 2 * n
             and Scheduler._decode_yields_in_chunk(self)
         ):
-            # Equal shares keep each forward as small as their count allows;
-            # Mistral Large 5 runs forwards of up to 4,096 tokens faster.
+            # Halve a span that two forwards cover, so the longer one is as short
+            # as can be. More forwards stay cap-sized: the cap is measured on them.
             n = spread_throttled_chunk(n, span, _CONTENDED_CHUNK_GRID)
         n = min(n, span)
 

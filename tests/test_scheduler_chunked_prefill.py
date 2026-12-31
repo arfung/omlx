@@ -1880,7 +1880,7 @@ def test_a_kept_pool_is_dropped_before_a_chunk_is_cut():
     evict.assert_not_called()
 
 
-def test_chunks_that_decodes_step_inside_split_a_block_evenly():
+def test_two_chunks_that_decodes_step_inside_split_a_block_evenly():
     tokenizer = MagicMock()
     tokenizer.eos_token_id = 2
     scheduler = Scheduler(
@@ -1904,7 +1904,8 @@ def test_chunks_that_decodes_step_inside_split_a_block_evenly():
 
     with patch("omlx.scheduler._sync_and_clear_cache"):
         assert plan_from_block_start(4416) == 4096
-        assert plan_from_block_start(3264) == 2752
+        # Three forwards keep the cap, so the rate it is measured on can grow.
+        assert plan_from_block_start(3264) == 3264
         # A step size off the 64-token grid is not a contended cap.
         assert plan_from_block_start(1000) == 1000
         # Without the hook a chunk stalls decodes, so it stays at the cap.
