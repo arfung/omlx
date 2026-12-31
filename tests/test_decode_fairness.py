@@ -473,8 +473,8 @@ class TestDecodeInsidePrefillChunk:
     def test_contended_chunks_follow_the_longer_target(self):
         s = self._scheduler([0.0])
         s._prefill_tps_best = 1000.0
-        # 2 s of prefill on the 64-token grid.
-        assert s._contended_prefill_cap() == 1984
+        # 1.5 s of prefill on the 64-token grid.
+        assert s._contended_prefill_cap() == 1472
         s._prefill_tps_best = 100000.0
         assert s._contended_prefill_cap() == 8192
         # Another engine's decodes cannot step inside this engine's chunk.
@@ -522,6 +522,52 @@ class TestDecodeInsidePrefillChunk:
         s._yield_to_decode(chunk)
         assert s.batch_generator.next_generated.call_count == 2
         assert s._decode_time_owed_s == 0.0
+
+    def test_the_remainder_of_a_yielding_chunk_keeps_the_gate_open(self, clock):
+        s = self._scheduler(clock)
+        s._yield_to_decode(_ChunkYield(mark=clock[0] - 0.2))
+        assert s._yield_step_s == pytest.approx(0.04)
+        # Less than one decode step is owed: the next chunk repays it inside.
+        s._decode_time_owed_s = 0.03
+        assert s._prefill_gate_open()
+        s._decode_time_owed_s = 0.05
+        assert not s._prefill_gate_open()
+        # Without the hook any debt closes the gate.
+        s._yields_in_prefill = False
+        s._decode_time_owed_s = 0.001
+        assert not s._prefill_gate_open()
+
+    def test_a_waiting_request_goes_ahead_of_every_chunk(self, clock):
+        s = self._scheduler(clock)
+        s.prefilling.append(MagicMock())
+        s.waiting.append(MagicMock())
+        order = []
+        s.batch_generator.next_generated.side_effect = lambda: iter([])
+        with (
+            patch.object(
+                s, "_advance_chunked_prefills", lambda *a, **k: order.append("chunk")
+            ),
+            patch.object(
+                s, "_schedule_waiting", lambda: order.append("admit") or ([], [])
+            ),
+        ):
+            s.step()
+            s.step()
+        assert order == ["admit", "chunk", "admit", "chunk"]
+        # Without the hook the two take turns at going first.
+        s._yields_in_prefill = False
+        order.clear()
+        with (
+            patch.object(
+                s, "_advance_chunked_prefills", lambda *a, **k: order.append("chunk")
+            ),
+            patch.object(
+                s, "_schedule_waiting", lambda: order.append("admit") or ([], [])
+            ),
+        ):
+            s.step()
+            s.step()
+        assert order == ["chunk", "admit", "admit", "chunk"]
 
     def test_queued_tokens_leave_with_their_cycle(self, clock):
         s = self._scheduler(clock)

@@ -1987,6 +1987,46 @@ class TestStepBurst:
         finally:
             engine.close()
 
+    @pytest.mark.asyncio
+    async def test_outputs_made_inside_a_step_follow_the_bursts_earlier_ones(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=3, budget=60)
+        seen = []
+        engine._output_collectors["a"] = MagicMock(
+            put=lambda output: seen.append(output.new_text)
+        )
+        engine._loop = asyncio.get_running_loop()
+        engine._running = True
+
+        def token(n):
+            return RequestOutput(request_id="a", new_text=str(n), completion_tokens=n)
+
+        steps = iter([[token(1)], None, [token(4)]])
+
+        def step():
+            made = next(steps)
+            if made is None:
+                # A prefill chunk: decode steps inside it stream at once.
+                assert engine.scheduler._mid_step_output_sink([token(2)]) is True
+                made = [token(3)]
+            return SchedulerOutput(has_work=True, outputs=made)
+
+        try:
+            engine.scheduler.step = step
+            engine.scheduler.has_requests = MagicMock(return_value=True)
+            engine.scheduler.running = {"a": MagicMock(first_text_released=True)}
+            loop = asyncio.get_running_loop()
+            burst = await loop.run_in_executor(None, engine._step_burst)
+            for output in burst:
+                engine._distribute_outputs(output.outputs)
+            assert seen == ["1", "2", "3", "4"]
+            assert engine._burst_steps is None
+        finally:
+            engine._running = False
+            engine._loop = None
+            engine.close()
+
     @pytest.mark.parametrize("first_tokens", [[11], [11, 12, 13]])
     def test_first_generated_chunk_ends_burst(
         self, mock_model, mock_tokenizer, first_tokens

@@ -470,6 +470,8 @@ class EngineCore:
         self._wake_event: Optional[asyncio.Event] = None
         # Decode steps that run inside a prefill chunk stream through here.
         self.scheduler._mid_step_output_sink = self._deliver_mid_step_outputs
+        # Steps of the burst in progress, read on the MLX thread only.
+        self._burst_steps: list | None = None
         self._start_time: Optional[float] = None
         self._steps_executed = 0
 
@@ -568,10 +570,17 @@ class EngineCore:
         loop = self._loop
         if loop is None or not self._running:
             return False
+        # Earlier steps of this burst have not been handed over yet, and
+        # their tokens come first.
+        earlier = self._burst_steps or ()
+        ordered = [item for step in earlier for item in step.outputs]
+        ordered.extend(outputs)
         try:
-            loop.call_soon_threadsafe(self._distribute_outputs, outputs)
+            loop.call_soon_threadsafe(self._distribute_outputs, ordered)
         except RuntimeError:
             return False
+        for step in earlier:
+            step.outputs = []
         return True
 
     def _distribute_outputs(self, outputs: list) -> None:
@@ -614,9 +623,16 @@ class EngineCore:
 
         Runs on the MLX executor thread. Returns the SchedulerOutputs in order.
         """
+        try:
+            self._burst_steps = outputs = []
+            return self._run_burst(outputs)
+        finally:
+            self._burst_steps = None
+
+    def _run_burst(self, outputs: list) -> list:
         max_steps = self.config.decode_burst_max_steps
         started = time.monotonic()
-        outputs = [self.scheduler.step()]
+        outputs.append(self.scheduler.step())
         if max_steps <= 1:
             return outputs
         # Adaptive budget: single active request -> aggressive (nothing else to

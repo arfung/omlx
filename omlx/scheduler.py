@@ -2173,8 +2173,9 @@ _CONTENDED_PREFILL_CHUNK = 512
 _CONTENDED_CHUNK_FLOOR = 256  # below this, per-chunk overheads dominate
 # A model that lets decodes step between the layers of a prefill chunk (see
 # omlx.prefill_yield) does not stall them for the chunk. Its contended chunks
-# are sized for the wait of a newly arrived request or an abort instead.
-_YIELDING_CHUNK_TARGET_MS = 2000.0
+# are sized for the wait of a newly arrived request or an abort instead. On an
+# M5 Ultra a 1.5 s Mistral Large 5 chunk runs within 3% of the widest one.
+_YIELDING_CHUNK_TARGET_MS = 1500.0
 # Smallest decode debt that starts decode steps inside a chunk.
 _YIELD_MIN_DEBT_S = 0.02
 _HELPER_FIRST_CHUNK_HALVINGS = 2
@@ -2870,6 +2871,9 @@ class Scheduler:
             getattr(model, "model_type", None) == "mistral_large5"
             and not self.config.moe_offload_active
         )
+        # Longest decode step of the last chunk that yielded: the debt such a
+        # chunk may leave behind without closing the prefill gate.
+        self._yield_step_s: float = 0.0
         self._yielded_outputs: list[RequestOutput] = []
         self._yielded_finished: set[str] = set()
         self._yielded_error: Exception | None = None
@@ -7504,6 +7508,7 @@ class Scheduler:
                 self._yielded_outputs.extend(outputs)
             chunk.mark = time.perf_counter()
             chunk.decode_s += chunk.mark - started
+            self._yield_step_s = chunk.step_s
 
     def _settle_yielded_decode(
         self, output: "SchedulerOutput", surface_error: bool = True
@@ -7553,12 +7558,23 @@ class Scheduler:
         """
         if not self._decode_fairness:
             return True
-        if self.running and self._decode_time_owed_s > 0.0:
+        if self.running and self._decode_time_owed_s > Scheduler._gate_slack_s(self):
             return False
         if not self.running:
             self._decode_time_owed_s = 0.0
             self._row_decode_tps = None
         return time.perf_counter() >= self._prefill_hold_deadline()
+
+    def _gate_slack_s(self) -> float:
+        """Decode debt that does not hold back the next chunk or admission.
+
+        A chunk that yields to decodes ends owing less than one decode step,
+        which the next chunk repays inside itself. Closing the gate on that
+        remainder would make a waiting request sit out a whole further chunk.
+        """
+        if not Scheduler._decode_yields_in_chunk(self):
+            return 0.0
+        return max(_YIELD_MIN_DEBT_S, self._yield_step_s)
 
     def _accrue_decode_debt(self, chunk_seconds: float) -> None:
         if not self._decode_fairness:
@@ -17741,6 +17757,10 @@ class Scheduler:
                         prefilling_before = {
                             request.request_id for request in self.prefilling
                         }
+                elif Scheduler._decode_yields_in_chunk(self):
+                    # Decodes step inside the admitted prefill and the chunk
+                    # alike, so a waiting request need not sit out a chunk.
+                    admit_first = True
                 else:
                     admit_first = self._admit_prefill_next
                     self._admit_prefill_next = not admit_first
