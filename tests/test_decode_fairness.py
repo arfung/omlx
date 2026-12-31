@@ -473,8 +473,8 @@ class TestDecodeInsidePrefillChunk:
     def test_contended_chunks_follow_the_longer_target(self):
         s = self._scheduler([0.0])
         s._prefill_tps_best = 1000.0
-        # 1.5 s of prefill on the 64-token grid.
-        assert s._contended_prefill_cap() == 1472
+        # 2 s of prefill on the 64-token grid.
+        assert s._contended_prefill_cap() == 1984
         s._prefill_tps_best = 100000.0
         assert s._contended_prefill_cap() == 8192
         # Another engine's decodes cannot step inside this engine's chunk.

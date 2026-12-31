@@ -2174,7 +2174,7 @@ _CONTENDED_CHUNK_FLOOR = 256  # below this, per-chunk overheads dominate
 # A model that lets decodes step between the layers of a prefill chunk (see
 # omlx.prefill_yield) does not stall them for the chunk. Its contended chunks
 # are sized for the wait of a newly arrived request or an abort instead.
-_YIELDING_CHUNK_TARGET_MS = 1500.0
+_YIELDING_CHUNK_TARGET_MS = 2000.0
 # Smallest decode debt that starts decode steps inside a chunk.
 _YIELD_MIN_DEBT_S = 0.02
 _HELPER_FIRST_CHUNK_HALVINGS = 2
