@@ -149,6 +149,7 @@ from .utils.metal_sync import (
     _default_generation_stream,
     _mx_buffer_access_lock,
     _sync_and_clear_cache,
+    chunk_peak,
     clear_thread_streams,
     set_chunk_memory_limit,
     unreleased_graphics_bytes,
@@ -5280,6 +5281,7 @@ class Scheduler:
             _trace_model_start = time.perf_counter()
             with (
                 Scheduler._chunk_backpressure(self),
+                chunk_peak(_pre_active) as peak,
                 mx.stream(self._stream),
                 Scheduler._decode_yielding(
                     self, _trace_chunk_start, embeds_array is None
@@ -5421,6 +5423,7 @@ class Scheduler:
                 requested_step=prefill_step_size,
                 throttled=throttled,
                 gathered_core=gathered_core,
+                peak_growth_bytes=peak.growth_bytes,
                 unowned_pool_bytes=Scheduler._unowned_pool_bytes(
                     self,
                     n_to_process,
@@ -7027,6 +7030,7 @@ class Scheduler:
         requested_step: int | None = None,
         throttled: bool = False,
         gathered_core: bool = False,
+        peak_growth_bytes: int | None = None,
         unowned_pool_bytes: int = 0,
     ) -> None:
         """Record footprint growth after a completed prefill chunk.
@@ -7044,6 +7048,8 @@ class Scheduler:
             and isinstance(monitor, MemoryMonitor)
             and monitor.uses_flat_overhead_accounting()
         ):
+            if peak_growth_bytes is None:
+                return
             min_chunk = max(1, self._prefill_min_chunk_tokens)
             representative = n_tokens >= min_chunk and not (
                 getattr(self, "_prefill_speed_priority", False)
@@ -7057,19 +7063,19 @@ class Scheduler:
             ) + monitor.estimate_prompt_kv_bytes(n_tokens)
             self._prefill_transient_tracker.observe_flat_overhead(
                 n_tokens,
-                delta,
+                peak_growth_bytes,
                 static_bytes=static,
                 gathered_core=gathered_core,
                 representative=representative,
             )
             logger.debug(
                 "[throttle:%s] flat-overhead rid=%s n=%d kv_len=%d "
-                "delta=%.2fMB static=%.2fMB overhead=%.2fMB debt=%.2fMB",
+                "peak=%.2fMB static=%.2fMB overhead=%.2fMB debt=%.2fMB",
                 loop_label,
                 request_id,
                 n_tokens,
                 kv_len,
-                delta / 1024**2,
+                peak_growth_bytes / 1024**2,
                 static / 1024**2,
                 self._prefill_transient_tracker.flat_overhead_bytes_for(
                     gathered_core
@@ -8349,6 +8355,7 @@ class Scheduler:
         _trace_model_start = time.perf_counter()
         with (
             Scheduler._chunk_backpressure(self),
+            chunk_peak(_pre_active) as peak,
             mx.stream(self._stream),
             Scheduler._decode_yielding(self, head.started, not head.helper) as yielding,
         ):
@@ -8397,6 +8404,7 @@ class Scheduler:
             requested_step=head.requested_step,
             throttled=head.throttled,
             gathered_core=all(plan.gathered_core for plan in plans),
+            peak_growth_bytes=peak.growth_bytes,
             unowned_pool_bytes=_unowned_pool,
         )
         for plan in plans:
