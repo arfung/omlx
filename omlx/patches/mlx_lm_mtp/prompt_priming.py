@@ -114,6 +114,7 @@ class _PrimeCtx:
     extra_keys: Optional[tuple[Any, ...]] = None
     extra_key_token_start: Optional[int] = None
     extra_key_ranges: Optional[list[tuple[int, tuple[Any, ...]]]] = None
+    cached_tokens: int = 0
     snapshot_candidate: Any = None
 
 
@@ -129,6 +130,7 @@ class _PrimePlan:
     extra_key_token_start: Optional[int] = None
     extra_key_ranges: Optional[list[tuple[int, tuple[Any, ...]]]] = None
     decode_boundary: int = 0
+    cached_tokens: int = 0
 
 
 @dataclass
@@ -738,6 +740,7 @@ def _prepare_prefix_context(
         extra_key_ranges=(
             list(extra_key_ranges) if extra_key_ranges is not None else None
         ),
+        cached_tokens=cached_tokens,
     )
     setattr(host, _PLAN_ATTR, plan)
     if cached_tokens <= 0:
@@ -785,6 +788,7 @@ def _prepare_prefix_context(
         extra_keys=extra_keys,
         extra_key_token_start=extra_key_token_start,
         extra_key_ranges=plan.extra_key_ranges,
+        cached_tokens=cached_tokens,
     )
     setattr(host, _CTX_ATTR, ctx)
     try:
@@ -921,6 +925,7 @@ def _publish_boundary_candidate(
             extra_keys=ctx.extra_keys,
             extra_key_token_start=ctx.extra_key_token_start,
             extra_key_ranges=ctx.extra_key_ranges,
+            resumed_from=ctx.cached_tokens,
         )
     except Exception as exc:
         logger.debug("MTP prefix sidecar publish failed closed: %s", exc)
@@ -1269,6 +1274,7 @@ def _capture_single(
                 plan.extra_key_token_start if plan is not None else None
             ),
             extra_key_ranges=(plan.extra_key_ranges if plan is not None else None),
+            cached_tokens=plan.cached_tokens if plan is not None else 0,
         )
         if not ctx.mtp_cache:
             return

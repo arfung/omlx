@@ -5729,6 +5729,7 @@ class BlockAwarePrefixCache(CacheManager):
         extra_key_token_start: int | None = None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
         replaces: int = 0,
+        resumed_from: int = 0,
     ) -> bool:
         """Keep an exact Lightning-MTP history at one backbone cache boundary.
 
@@ -5738,9 +5739,11 @@ class BlockAwarePrefixCache(CacheManager):
         never make the target model consume an invented history.
         ``replaces`` names an earlier boundary of ``tokens`` whose snapshot this
         one supersedes. Of the other earlier boundaries of ``tokens``, the
-        newest on the block grid stay as restore points, and a tail gives way
-        to the next tail, so a conversation's turns do not evict the snapshots
-        of other conversations.
+        newest on the block grid stay as restore points. ``resumed_from`` is
+        the boundary the request's prefill began at: a tail at or below it is
+        an earlier turn's and gives way to this tail, so a conversation's
+        turns do not evict the snapshots of other conversations. A tail above
+        it is a shared-tail stop of this prompt and stays.
         """
         boundary_tokens = int(boundary_tokens)
         if snapshot is None or not 0 < boundary_tokens <= len(tokens):
@@ -5763,7 +5766,10 @@ class BlockAwarePrefixCache(CacheManager):
                 if own not in snapshots or self.paged_cache.is_shared_tail(own):
                     continue
                 if length % self.block_size:
-                    superseded = boundary_tokens % self.block_size != 0
+                    superseded = (
+                        boundary_tokens % self.block_size != 0
+                        and length <= resumed_from
+                    )
                 else:
                     on_grid += 1
                     superseded = on_grid > _MTP_PREFIX_GRID_SNAPSHOTS
