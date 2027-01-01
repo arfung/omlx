@@ -5734,8 +5734,9 @@ class BlockAwarePrefixCache(CacheManager):
         never make the target model consume an invented history.
         ``replaces`` names an earlier boundary of ``tokens`` whose snapshot this
         one supersedes. Of the other earlier boundaries of ``tokens``, the
-        newest on the block grid stay as restore points; a conversation's
-        older tails give way to its newest, not to other conversations'.
+        newest on the block grid stay as restore points, and a tail gives way
+        to the next tail, so a conversation's turns do not evict the snapshots
+        of other conversations.
         """
         boundary_tokens = int(boundary_tokens)
         if snapshot is None or not self._mtp_prefix_keyed(
@@ -5748,14 +5749,17 @@ class BlockAwarePrefixCache(CacheManager):
             tips = self._chain_tips(tokens, earlier | {boundary_tokens}, extra_keys)
             tip = tips[boundary_tokens]
             snapshots.pop(tips.get(int(replaces)), None)
-            kept = 0
+            on_grid = 0
             for length in sorted(earlier, reverse=True):
                 own = tips[length]
                 if own not in snapshots or self.paged_cache.is_shared_tail(own):
                     continue
-                if length % self.block_size == 0 and kept < _MTP_PREFIX_GRID_SNAPSHOTS:
-                    kept += 1
+                if length % self.block_size:
+                    superseded = boundary_tokens % self.block_size != 0
                 else:
+                    on_grid += 1
+                    superseded = on_grid > _MTP_PREFIX_GRID_SNAPSHOTS
+                if superseded:
                     del snapshots[own]
             snapshots[tip] = (boundary_tokens, snapshot)
             snapshots.move_to_end(tip)

@@ -258,8 +258,11 @@ def test_conversation_snapshots_give_way_to_its_own_newer_ones():
 
     timeline = list(range(100, 124))
     boundaries = (9, 12, 14, 16, 19, 20, 23)
-    for boundary in boundaries:
+    for boundary in boundaries[:-1]:
         assert cache.store_mtp_prefix_snapshot(timeline, boundary, boundary)
+    # A tail outlives a later grid boundary and gives way to the next tail.
+    assert cache.restore_mtp_prefix_snapshot(timeline, 19) == 19
+    assert cache.store_mtp_prefix_snapshot(timeline, 23, 23)
 
     assert cache.restore_mtp_prefix_snapshot(other, 7) == "other"
     assert [
