@@ -5682,8 +5682,6 @@ class BlockAwarePrefixCache(CacheManager):
         extra_key_token_start: int | None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
     ) -> dict[int, BlockHash | None]:
-        """Return the backbone chain hash of ``tokens[:n]`` for each ``n``."""
-
         def block_hash(parent: BlockHash | None, end: int) -> BlockHash:
             return compute_block_hash(
                 parent,
