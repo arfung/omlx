@@ -847,8 +847,12 @@ def _capture_boundary_candidate(
     except Exception as exc:
         logger.debug("MTP prefix boundary capture failed closed: %s", exc)
         return
-    if isinstance(previous, _MtpBoundaryCandidate) and previous.boundary_tokens % block:
-        # An off-grid tail, such as the shared system prefix, is lost on replace.
+    if isinstance(previous, _MtpBoundaryCandidate) and (
+        previous.boundary_tokens % block
+        or (boundary % block and boundary >= len(ctx.prompt_tokens) - 1)
+    ):
+        # An off-grid tail, such as the shared system prefix, is lost on
+        # replace, and so is the grid boundary below the prompt's own tail.
         _publish_boundary_candidate(ctx, previous)
     ctx.snapshot_candidate = candidate
 

@@ -186,7 +186,7 @@ def test_block_prefix_cache_mtp_sidecar_uses_live_chain_hash_and_evicts(boundary
     assert cache.restore_mtp_prefix_snapshot(tokens, boundary) is None
 
 
-def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
+def test_block_prefix_cache_mtp_sidecar_lru_and_clear_lifecycle():
     """MTP sidecars remain bounded, a shared tail's sidecar does not take an
     ordinary slot, and sidecars follow wholesale cache clears."""
     from omlx.cache.prefix_cache import BlockAwarePrefixCache
@@ -213,7 +213,7 @@ def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
     cache._mtp_prefix_snapshot_lock = threading.RLock()
 
     entries = []
-    for branch in range(6):
+    for branch in range(18):
         tokens = [branch * 100 + i for i in range(8)]
         snapshot = object()
         assert cache.store_mtp_prefix_snapshot(tokens, 8, snapshot)
@@ -224,7 +224,7 @@ def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
         if branch == 0:
             shared.add(tip)
 
-    assert len(cache._mtp_prefix_snapshots) == 5
+    assert len(cache._mtp_prefix_snapshots) == 17
     assert cache.restore_mtp_prefix_snapshot(entries[0][0], 8) is entries[0][2]
     assert cache.restore_mtp_prefix_snapshot(entries[1][0], 8) is None
     assert cache.restore_mtp_prefix_snapshot(entries[-1][0], 8) is entries[-1][2]
@@ -238,6 +238,33 @@ def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
     cache._on_hash_map_cleared()
     assert not cache._mtp_prefix_snapshots
     assert not cache._prefix_index
+
+
+def test_conversation_snapshots_give_way_to_its_own_newer_ones():
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    cache = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+    cache.block_size = 4
+    cache.paged_cache = SimpleNamespace(
+        model_name="tiny-mtp-turns-test",
+        cache_revision=None,
+        cached_block_hash_to_block=SimpleNamespace(get_block=lambda tip: tip),
+        is_shared_tail=lambda tip: False,
+    )
+    cache._mtp_prefix_snapshots = OrderedDict()
+    cache._mtp_prefix_snapshot_lock = threading.RLock()
+    other = list(range(8))
+    assert cache.store_mtp_prefix_snapshot(other, 7, "other")
+
+    timeline = list(range(100, 124))
+    boundaries = (9, 12, 14, 16, 19, 20, 23)
+    for boundary in boundaries:
+        assert cache.store_mtp_prefix_snapshot(timeline, boundary, boundary)
+
+    assert cache.restore_mtp_prefix_snapshot(other, 7) == "other"
+    assert [
+        cache.restore_mtp_prefix_snapshot(timeline, boundary) for boundary in boundaries
+    ] == [None, None, None, 16, None, 20, 23]
 
 
 def test_long_reply_keeps_other_conversation_snapshot():
@@ -471,6 +498,32 @@ class TestCaptureFold:
         ref_cache = _reference_head_cache(model, tokens)
         for (k, v), (rk, rv) in zip(
             _kv_entries(ctx.mtp_cache), _kv_entries(ref_cache)
+        ):
+            assert mx.allclose(k, rk, rtol=1e-4, atol=1e-4)
+            assert mx.allclose(v, rv, rtol=1e-4, atol=1e-4)
+
+    def test_grid_boundary_below_a_tail_keeps_its_head_history(self, strict_model):
+        model = strict_model
+        tokens = _tokens(13, seed=40)
+        sidecar = _MemoryMtpPrefixCache(block_size=8)
+        cache = _make_cache(model)
+        prompt_priming.prepare_prefix_context(
+            model,
+            request_id="cold",
+            prompt_tokens=tokens.tolist(),
+            cached_tokens=0,
+            prefix_cache=sidecar,
+        )
+        _chunked_prefill(model, cache, tokens[:12], [12])
+        prompt_priming.capture_tail_boundary(model, "cold", 12)
+        model(tokens[12:][None, :], cache=cache, return_hidden=True)
+        assert prompt_priming.take_primed(model, cache, tokens[12:]) is not None
+
+        kept = {n: snap for (_, n), snap in sidecar.snapshots.items()}
+        assert {n: snap.head_len for n, snap in kept.items()} == {8: 7, 12: 11}
+        ref_cache = _reference_head_cache(model, tokens[:8])
+        for (k, v), (rk, rv) in zip(
+            _kv_entries(kept[8].mtp_cache), _kv_entries(ref_cache)
         ):
             assert mx.allclose(k, rk, rtol=1e-4, atol=1e-4)
             assert mx.allclose(v, rv, rtol=1e-4, atol=1e-4)
