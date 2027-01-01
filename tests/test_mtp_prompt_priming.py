@@ -213,7 +213,7 @@ def test_block_prefix_cache_mtp_sidecar_lru_and_clear_lifecycle():
     cache._mtp_prefix_snapshot_lock = threading.RLock()
 
     entries = []
-    for branch in range(18):
+    for branch in range(10):
         tokens = [branch * 100 + i for i in range(8)]
         snapshot = object()
         assert cache.store_mtp_prefix_snapshot(tokens, 8, snapshot)
@@ -224,7 +224,7 @@ def test_block_prefix_cache_mtp_sidecar_lru_and_clear_lifecycle():
         if branch == 0:
             shared.add(tip)
 
-    assert len(cache._mtp_prefix_snapshots) == 17
+    assert len(cache._mtp_prefix_snapshots) == 9
     assert cache.restore_mtp_prefix_snapshot(entries[0][0], 8) is entries[0][2]
     assert cache.restore_mtp_prefix_snapshot(entries[1][0], 8) is None
     assert cache.restore_mtp_prefix_snapshot(entries[-1][0], 8) is entries[-1][2]

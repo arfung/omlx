@@ -123,10 +123,10 @@ _BACKFILL_CHECKED_MAX_ENTRIES = 4096
 # conversation keeps its newest tail, one boundary inside a reply and its two
 # newest prefill boundaries on the block grid; those four entries bound the
 # worst-case Qwen4 100K-context footprint to roughly the same order as one
-# ordinary request cache, and sixteen cover four conversations.  The entries
+# ordinary request cache, and eight cover two conversations.  The entries
 # are keyed by the *same* chain hash as the backbone block and are dropped
 # with that block/hash lifecycle.
-_MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 16
+_MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 8
 _MTP_PREFIX_GRID_SNAPSHOTS = 2
 
 
