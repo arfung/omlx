@@ -700,8 +700,8 @@ def _prepare_prefix_context(
     the uncached suffix can continue folding without replaying the trunk.
     The sidecar is ``snapshot`` when the caller holds one for that offset,
     else the prefix cache's.
-    Missing, stale, VLM-range-keyed, or shape-incompatible snapshots fail
-    closed to the existing unprimed path.
+    Missing, stale, or shape-incompatible snapshots fail closed to the
+    existing unprimed path.
 
     Returns True only when a warm sidecar was restored.  Repeating the call
     for the same request is idempotent and never double-primes a live suffix.
