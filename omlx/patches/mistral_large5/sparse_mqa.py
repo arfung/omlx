@@ -19,7 +19,7 @@ from .kernels import decode_exact_linear, indexer_scores_d128, project
 from .rows_cache import SparseRows
 
 _NATIVE_TOPK_SIZES = (512, 2048)
-_NAX_INDEXER_MIN_ROWS = 8
+_NAX_INDEXER_MIN_ROWS = 6
 _SPARSE_MQA_MICRO_CHUNK = 16
 _SPARSE_MQA_BATCHED_ROWS = 64
 

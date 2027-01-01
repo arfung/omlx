@@ -3401,6 +3401,46 @@ class _DepthController:
         return best_d
 
 
+class _SizedChainExit:
+    """Depth control of a head that sizes its own chains.
+
+    The chain picks its own length every cycle, so no depth is searched or
+    timed. This only notices when first drafts stop being accepted, stops
+    drafting for a cycle and lets the sequence leave for the plain decoder,
+    as the depth controller does once speculation loses.
+    """
+
+    WINDOW = 24
+    # A sized cycle with a rejected first draft costs about 1.13 plain steps.
+    MIN_ACCEPTED = 3
+
+    def __init__(self, depth: int):
+        self.cur = self.max_depth = depth
+        self.t: dict[int, float] = {}
+        self.started_ts = time.monotonic()
+        self.exit_streak = 0
+        self._recent: deque[bool] = deque(maxlen=self.WINDOW)
+        self._warmup = [depth]
+
+    def observe(
+        self, used: int, accepted: int, cycle_ms: float, time_sample: bool = True
+    ) -> None:
+        if self.cur == 0:
+            self.exit_streak += 1
+            return
+        self._recent.append(accepted > 0)
+        if len(self._recent) < self.WINDOW:
+            return
+        self._warmup = []
+        if sum(self._recent) < self.MIN_ACCEPTED:
+            self.cur = 0
+            self.exit_streak = 1
+
+    def should_exit(self) -> bool:
+        # One cycle after the last drafted one: nothing speculative is pending then.
+        return self.exit_streak > 1
+
+
 # Legacy defaults for custom samplers without request sampling metadata.
 _DRAFT_SAMPLER_TEMP = 0.6
 _DRAFT_SAMPLER_TOP_P = 0.95
@@ -3714,6 +3754,35 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
             mx.async_eval(state.drafts)
 
 
+def _sized_chain(model) -> tuple | None:
+    # (limit, step floor, row floor) of a head that sizes its own chains. A draft's
+    # confidence is the top probability of the distribution it is drawn from, not its
+    # draw, so a sized chain keeps the target law.
+    if _mtp_depth_fixed(model):
+        return None
+    return getattr(_mtp_language_model(model), "_omlx_mtp_chain_sizing", None)
+
+
+def _chain_sizing(model, state: _MtpState, depth: int, row) -> tuple | None:
+    if row is not None or not state.verifies_alone:
+        return None
+    return _sized_chain(model) if depth == state.depth > 1 else None
+
+
+def _sized_drafts(tops: list, read: list[float], steps: int, sizing: tuple) -> int:
+    # The last draft's own confidence is not waited for: the verify takes it only if the
+    # chain would have gone on past it.
+    _, step_floor, row_floor = sizing
+    if len(read) < steps - 1:
+        read.append((read[-1] if read else 1.0) * math.exp(tops[steps - 2].item()))
+    keep = 1
+    while keep < steps - 1 and read[keep] >= row_floor:
+        keep += 1
+    if keep == steps - 1 and read[-1] >= step_floor:
+        keep = steps
+    return keep
+
+
 def _chain_next_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -3829,7 +3898,11 @@ def _chain_next_drafts(
     snap = _snap_snapshotable(draft_procs)
 
     sparse_ids: List[Any] = []
-    for j in range(depth):
+    sizing = _chain_sizing(model, state, depth, row) if coarse is None else None
+    tops: list = []
+    read: list[float] = []
+    steps = sizing[0] if sizing is not None else depth
+    for j in range(steps):
         if coarse is not None:
             if is_greedy_draft:
                 tok = coarse.greedy_token(source)
@@ -3859,13 +3932,23 @@ def _chain_next_drafts(
                 tok, accept_lp = _sample_draft_with_logprobs(sampler, lp_2d)
             draft_lps.append(lp_2d.squeeze(0))
         tok = _ensure_uint32(tok)
+        if sizing is not None and not sparse_ids:
+            sizing, steps = None, depth
+        if sizing is not None:
+            tops.append(accept_lp[0, 0])
+            if j >= 2:
+                # Read while the step before this one runs, so the GPU never waits.
+                read.append((read[-1] if read else 1.0) * math.exp(tops[j - 2].item()))
+                if read[-1] < sizing[1]:
+                    del sparse_ids[j:], draft_lps[j:]
+                    break
         draft_toks.append(tok)
         if not (coarse is not None and is_greedy_draft):
             draft_accept_lps.append(accept_lp.squeeze(0))
-        if j + 1 == depth:
+        if j + 1 == steps:
             break
         # Start this step on the GPU while the host encodes the next one.
-        mx.async_eval(tok, h)
+        mx.async_eval(tok, h, *tops[-1:])
         if coarse is None:
             logits, head_hidden = model.mtp_forward(
                 h,
@@ -3879,6 +3962,12 @@ def _chain_next_drafts(
         h = head_hidden[:, -1:]
 
     _restore_snapshotable(draft_procs, snap)
+
+    if sizing is not None:
+        mx.async_eval(draft_toks[-1], tops[len(draft_toks) - 1])
+        keep = _sized_drafts(tops, read, len(draft_toks), sizing)
+        del draft_toks[keep:], sparse_ids[keep:]
+        del draft_accept_lps[keep:], draft_lps[keep:]
 
     if draft_toks:
         state.drafts = mx.concatenate(draft_toks)
@@ -3913,6 +4002,9 @@ def _chain_next_drafts(
 
 def _attach_depth_control(gen_batch: Any, state: _MtpState, drafter, depth: int):
     if depth <= 1 or _mtp_depth_fixed(gen_batch.model):
+        return
+    if _sized_chain(gen_batch.model) is not None:
+        state.controller = _SizedChainExit(depth)
         return
     factory = getattr(_dspark_host(gen_batch.model), "make_mtp_depth_controller", None)
     if factory is None and hasattr(drafter, "depth_controller_factory"):
@@ -4209,6 +4301,11 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
     for state in states:
         state.verifies_alone = len(states) == 1
         state.batch_rows = len(states)
+    if len(states) > 1 and _sized_chain(gen_batch.model) is not None:
+        # A chain sized while its request drafted alone can be deeper than the cohort's depth.
+        for state in states:
+            if state.chain and not state.copy_drafts:
+                _clip_block_drafts(state, state.depth)
     drafter = _drafter_for(gen_batch.model)
     total = None
     sharing = (
