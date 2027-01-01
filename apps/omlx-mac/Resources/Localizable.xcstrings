@@ -21594,6 +21594,42 @@
         }
       }
     },
+    "models.library.files" : {
+      "comment" : "Tooltip and context menu item that opens the model's Hugging Face file list, to review downloads and fetch more files",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dateien…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Files…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File…"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файлы…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件…"
+          }
+        }
+      }
+    },
     "models.library.gguf.help" : {
       "comment" : "Tooltip on the GGUF badge in the model library",
       "extractionState" : "manual",
@@ -38163,6 +38199,18 @@
             "value" : "Predefinito del modello"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル既定"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38173,6 +38221,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "模型默认"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
           }
         }
       }
@@ -38199,6 +38253,18 @@
             "value" : "%lld token"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld トークン"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38209,6 +38275,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld 个 Token"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
           }
         }
       }

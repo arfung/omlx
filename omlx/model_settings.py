@@ -52,7 +52,8 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "mistral_large5",
 )
 
-QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
+QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe", "agnes_pro"})
+LINEAR_ATTENTION_LAYER_TYPES = frozenset({"linear_attention", "agnes_delta_attention"})
 
 
 def is_qwen4_exp_model_type(model_type: str | None) -> bool:
@@ -862,9 +863,10 @@ class ModelSettings:
         # Get valid field names
         valid_fields = {f.name for f in fields(cls)}
 
-        # Filter to only valid keys
         filtered_data = {
-            k: v for k, v in rename_legacy_fields(data).items() if k in valid_fields
+            k: copy.deepcopy(v)
+            for k, v in rename_legacy_fields(data).items()
+            if k in valid_fields
         }
 
         return cls(**filtered_data)

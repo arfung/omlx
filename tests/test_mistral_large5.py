@@ -43,7 +43,6 @@ from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import m5_gather_qmm_nax as nax
 from omlx.patches.mistral_large5 import a8 as mistral5_a8
 from omlx.patches.mistral_large5 import compact as mistral5_compact
-from omlx.patches.mistral_large5 import kv_affine8
 from omlx.patches.mistral_large5 import compact_estimate as mistral5_estimate
 from omlx.patches.mistral_large5 import kv_affine8
 from omlx.patches.mistral_large5 import language as mistral5_language
@@ -66,13 +65,10 @@ from omlx.patches.mistral_large5.config import (
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
     DRAFT_SCAN_BLOCK,
-    DRAFT_SCAN_GROUP,
     affine_decode_head,
     affine_q4_decode_head,
     clamped_relu2_fast,
     draft_candidate_head,
-    draft_scan,
-    draft_scan_rows,
     indexer_scores_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
@@ -96,7 +92,11 @@ from omlx.patches.moe_expert_offload import (
 from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch, prompt_priming
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import batched_head
-from omlx.patches.mlx_lm_mtp import prompt_priming
+from omlx.patches.mlx_lm_mtp.draft_scan import (
+    DRAFT_SCAN_GROUP,
+    draft_scan,
+    draft_scan_rows,
+)
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.moe_verify_gather import ExpertReads
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
@@ -2568,8 +2568,6 @@ def test_gdp_single_token_decode_compile_matches_eager(
         for a, b in zip(actual, reference):
             assert a.shape == b.shape and a.dtype == b.dtype
             assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
-    # One block per capture mode for the layer without a MoE; the MoE layer is
-    # handed over in pieces instead of compiled.
     assert compiled == 2
 
 
@@ -2602,7 +2600,6 @@ def test_staged_moe_layers_match_one_evaluation(
     with patch.object(mx, "async_eval", wraps=mx.async_eval) as handed:
         staged = run()
     moe_layers = sum(layer.spec.is_moe for layer in lm.model.layers)
-    # Reads, mixer, shared expert, routed experts: per MoE layer and forward.
     assert moe_layers == 2 and handed.call_count == 4 * moe_layers * 3
 
     monkeypatch.setattr(mx, "async_eval", lambda *_, **__: None)

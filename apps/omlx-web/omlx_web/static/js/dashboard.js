@@ -5404,8 +5404,11 @@
             startStatsRefresh() {
                 this.stopStatsRefresh();
                 this.loadStats();
-                this._statsRefreshTimer = setInterval(() => {
-                    this.loadStats(false);
+                this._statsRefreshTimer = setInterval(async () => {
+                    if (this._statsRefreshPending) return;
+                    this._statsRefreshPending = true;
+                    await this.loadStats(false);
+                    this._statsRefreshPending = false;
                 }, 500);
             },
 
@@ -8876,7 +8879,7 @@
             oqSelectedModelHasNgramTable() {
                 const type = (this.oqSelectedModelType() || '')
                     .toLowerCase().replace(/-/g, '_').replace(/_text$/, '');
-                return type === 'deepseek_v41' || type === 'qwen4_exp' || type === 'qwen4_moe';
+                return ['deepseek_v41', 'qwen4_exp', 'qwen4_moe', 'agnes_pro'].includes(type);
             },
 
             oqPreservesNgram() {
@@ -9508,7 +9511,10 @@
                     } else if (sortBy === 'likes') {
                         return dir * ((a.likes || 0) - (b.likes || 0));
                     } else if (sortBy === 'size') {
-                        return dir * ((a.size || 0) - (b.size || 0));
+                        const aKnown = a.size > 0;
+                        const bKnown = b.size > 0;
+                        if (aKnown !== bKnown) return aKnown ? -1 : 1;
+                        return dir * (a.size - b.size);
                     } else if (sortBy === 'params') {
                         return dir * ((a.params || 0) - (b.params || 0));
                     }

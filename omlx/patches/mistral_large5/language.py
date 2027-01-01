@@ -15,6 +15,7 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 from ... import prefill_yield
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
+from ..mlx_lm_mtp.draft_scan import draft_scan_rows
 from ..moe_verify_gather import ExpertReads
 from ..qwen35_verify_sdpa_split import ChainKVCache
 from . import kv_affine8, rows_cache
@@ -26,7 +27,6 @@ from .kernels import (
     affine_q4_decode_head,
     decode_exact_linear,
     draft_candidate_head,
-    draft_scan_rows,
     wide_read2_rms_norm,
 )
 from .moe import (
@@ -45,9 +45,6 @@ def _is_recurrent_cache(cache: Any) -> bool:
     return isinstance(cache, ArraysCache)
 
 
-# Largest step whose MoE layers go to the GPU in stages (see _forward). An
-# 8,192-token prefill chunk gains 1% from it and peaks 0.8 GiB higher, because the
-# two branches' intermediates are then alive together.
 _STAGED_MAX_TOKENS = 4096
 
 
@@ -113,7 +110,6 @@ class MistralLarge5DecoderLayer(nn.Module):
                 and cache is not None
                 and streams.shape[0] * streams.shape[1] <= _STAGED_MAX_TOKENS
                 and mx.default_device() == mx.gpu
-                # Offloaded experts overlap their reads through prepared routes.
                 and not self.mlp.switch_mlp.offloaded
             )
             return self._forward(
@@ -197,6 +193,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.input_layernorm.eps,
             )
             if staged:
+                # mlx: in one eval, reading an earlier output is a full encoder barrier
                 mx.async_eval(mixer_in, shortcut_in)
             switch = self.mlp.switch_mlp
             if (

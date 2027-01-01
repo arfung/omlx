@@ -1081,15 +1081,11 @@ def retain_batch_head_history(batch, owner):
 def retain_parked_head_history(
     model, uid, mtp_cache, folded, pending_hidden, cache, plan, fail_closed=False
 ):
-    """Keep a singleton's committed head history across a handoff to ordinary decode.
+    """Keep a singleton's committed head history across a handoff.
 
-    A park handoff feeds the last committed token: ``pending_hidden`` is its
-    head input, so the next ordinary decode token continues the same
-    timeline. A late-join handoff leaves that token outside the target cache
-    as the ordinary step's next input, and ``mtp_cache`` already holds its
-    pair: ``pending_hidden`` is None and the step only sets it, as after a
-    batch handoff. With ``fail_closed`` a broken timeline drops the history
-    instead of stopping decode. Returns whether the history was kept.
+    ``pending_hidden`` is the head input of the token the handoff just fed,
+    or None when that token is still the next ordinary input. ``fail_closed``
+    drops the history on a broken timeline instead of stopping decode.
     """
     host, registry = _owned(model, create=True)
     anchor = _anchor(cache)
