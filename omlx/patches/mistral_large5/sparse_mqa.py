@@ -403,7 +403,7 @@ class MistralSparseMQAAttention(nn.Module):
         queries: mx.array,
         rows: list[tuple[mx.array, mx.array, mx.array]],
     ) -> mx.array:
-        """One attention call for requests that each picked from their own 8-bit rows."""
+        """One attention call for requests that each picked from their own cache."""
         batch, _, q_len, _ = queries.shape
         topk = rows[0][2].shape[-1]
         q_pos = mx.array(
@@ -470,8 +470,7 @@ class MistralSparseMQAAttention(nn.Module):
             topk_idx = self.indexer(xi, mask=mask, cache=row[1])
             steps.append((n, mask, k_i, v_i, topk_idx))
         if (
-            self.kv_affine8
-            and batch > 1
+            batch > 1
             and q_len <= _SPARSE_MQA_MICRO_CHUNK
             and all(
                 n == q_len and topk_idx is not None and not isinstance(mask, mx.array)

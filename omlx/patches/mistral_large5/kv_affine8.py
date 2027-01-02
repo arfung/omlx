@@ -72,6 +72,17 @@ _UNPACK_SOURCE = """
     }
 """
 
+_COPY_SOURCE = """
+    uint t = thread_position_in_grid.x;
+    uint j = thread_position_in_grid.y;
+    uint r = thread_position_in_grid.z;
+    size_t src = size_t(ROW_INDEX) * W + t * 16;
+    size_t dst = (size_t(r) * PICKS + j) * W + t * 16;
+    for (uint e = 0; e < 16; ++e) {
+        out[dst + e] = rows[src + e];
+    }
+"""
+
 
 def pack(x: mx.array) -> mx.array:
     """Pack float vectors ``[..., W]`` into uint8 rows ``[..., row_width(W)]``."""
@@ -168,15 +179,23 @@ def gather(rows: mx.array, idx: mx.array, dtype: mx.Dtype) -> mx.array:
 
 
 def gather_rows(rows: list[mx.array], idx: mx.array, dtype: mx.Dtype) -> mx.array:
-    """``gather`` for several requests at once, each picking from its own rows.
+    """Read the rows several requests pick, each from its own ``rows[b]``.
 
-    ``rows[b]`` is ``[1, N_b, row_width(W)]`` and ``idx`` is ``[B, R, K]``; the
-    result is ``[B, R, K, W]``.
+    ``rows[b]`` is ``[1, N_b, W]`` or packed ``[1, N_b, row_width(W)]`` and
+    ``idx`` is ``[B, R, K]``; the result is ``[B, R, K, W]``.
     """
     batch, n_query, picks = idx.shape
-    if mx.default_device() != mx.gpu or idx.size == 0:
+    packed = rows[0].dtype == mx.uint8
+    width = _vector_width(rows[0].shape[-1]) if packed else rows[0].shape[-1]
+    if mx.default_device() != mx.gpu or idx.size == 0 or width % _SPAN:
         return mx.concatenate(
-            [gather(one, idx[b : b + 1], dtype) for b, one in enumerate(rows)], axis=0
+            [
+                gather(one, idx[b : b + 1], dtype)
+                if packed
+                else mx.take(one[0], idx[b : b + 1], axis=0)
+                for b, one in enumerate(rows)
+            ],
+            axis=0,
         )
     if batch > _GATHER_ROWS_MAX:
         return mx.concatenate(
@@ -188,26 +207,33 @@ def gather_rows(rows: list[mx.array], idx: mx.array, dtype: mx.Dtype) -> mx.arra
             ],
             axis=0,
         )
-    width = _vector_width(rows[0].shape[-1])
     names = [f"rows{b}" for b in range(batch)]
     select = "".join(
         f"    if (thread_position_in_grid.z / R == {b}) rows = {name};\n"
         for b, name in enumerate(names[1:], 1)
     )
+    source = _UNPACK_SOURCE if packed else _COPY_SOURCE
     kernel = _get_kernel(
-        f"ml5_kv_affine8_gather_rows{batch}",
+        f"ml5_kv_{'affine8' if packed else 'plain'}_gather_rows{batch}",
         [*names, "idx"],
         ["out"],
-        "    const device uint8_t* rows = rows0;\n"
+        "    const device T_ROW* rows = rows0;\n"
         + select
-        + _UNPACK_SOURCE.replace("ROW_INDEX", "idx[size_t(r) * PICKS + j]"),
+        + source.replace("ROW_INDEX", "idx[size_t(r) * PICKS + j]"),
     )
+    out_dtype = dtype if packed else rows[0].dtype
     (out,) = kernel(
         inputs=[*rows, idx.astype(mx.int32)],
-        template=[("T_OUT", dtype), ("W", width), ("PICKS", picks), ("R", n_query)],
+        template=[
+            ("T_ROW", rows[0].dtype),
+            ("T_OUT", out_dtype),
+            ("W", width),
+            ("PICKS", picks),
+            ("R", n_query),
+        ],
         grid=(width // _SPAN, picks, batch * n_query),
         threadgroup=(width // _SPAN, 16, 1),
         output_shapes=[(batch, n_query, picks, width)],
-        output_dtypes=[dtype],
+        output_dtypes=[out_dtype],
     )
     return out
