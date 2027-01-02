@@ -3604,7 +3604,7 @@ def test_batched_mtp_drafts_match_ragged_serial_heads() -> None:
     assert [job[1].mtp_cache[0].offset for job in jobs] == [3, 4]
 
 
-def test_batched_mtp_stops_above_four_rows() -> None:
+def test_batched_mtp_stops_above_eight_rows() -> None:
     model = Model(_tiny_config())
     model.language_model.attach_mtp()
     model.language_model.configure_mtp(True)
@@ -3619,8 +3619,8 @@ def test_batched_mtp_stops_above_four_rows() -> None:
         )
 
     assert mtp_bg._is_mtp_batch_eligible(batch(2))
-    assert mtp_bg._is_mtp_batch_eligible(batch(4))
-    assert not mtp_bg._is_mtp_batch_eligible(batch(5))
+    assert mtp_bg._is_mtp_batch_eligible(batch(8))
+    assert not mtp_bg._is_mtp_batch_eligible(batch(9))
 
 
 @needs_metal
