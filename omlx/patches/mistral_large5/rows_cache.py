@@ -142,6 +142,13 @@ class SparseRows:
 SparseRows._omlx_rows = SparseRows
 
 
+def _unpadded_rows(rows: int, width: int) -> bool:
+    return True
+
+
 def mark(cache: Any) -> None:
     """Flag one request's sparse-layer cache to join batches as a row."""
     cache._omlx_rows = SparseRows
+    # Admission asks the leaf caches whether a joining request pads the batch.
+    for leaf in cache.caches:
+        leaf.unpadded_rows = _unpadded_rows

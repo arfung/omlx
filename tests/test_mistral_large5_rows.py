@@ -43,6 +43,15 @@ def test_a_request_cache_stays_a_plain_cache_list_and_is_marked(lm):
     assert all(c._omlx_rows is SparseRows for c in sparse)
 
 
+def test_admission_charges_no_padding_for_rows(lm):
+    sparse = _sparse_layers(lm.make_cache())
+    leaves = [leaf for c in sparse for leaf in c.caches]
+    assert leaves and all(leaf.unpadded_rows(3, 40_000) for leaf in leaves)
+    lm.configure_mtp(False)
+    plain = [leaf for c in _sparse_layers(lm.make_cache()) for leaf in c.caches]
+    assert not any(hasattr(leaf, "unpadded_rows") for leaf in plain)
+
+
 def test_rows_follow_lightning_mtp(lm):
     assert all(layer._omlx_rows for layer in lm.layers)
     lm.configure_mtp(False)

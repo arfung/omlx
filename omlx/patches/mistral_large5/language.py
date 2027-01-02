@@ -460,7 +460,10 @@ class LanguageModel(nn.Module):
             if layer.is_linear_attention:
                 caches.append(ArraysCache(size=2))
             elif layer.has_indexer:
-                caches.append(CacheList(KVCache(), KVCache()))
+                cache = CacheList(KVCache(), KVCache())
+                if layer._omlx_rows:
+                    rows_cache.mark(cache)
+                caches.append(cache)
             else:
                 caches.append(KVCache())
         return caches
