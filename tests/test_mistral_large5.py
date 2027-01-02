@@ -3091,13 +3091,14 @@ class _SpaceTok:
         return " ".join(str(i) for i in ids)
 
 
-def _kept_turn_rig(cache_dir: str) -> tuple[Model, Scheduler]:
-    assert apply_mlx_lm_mtp_patch()
-    mx.random.seed(7)
-    model = Model(_tiny_config(with_vision=False, index_topk=8))
-    model.language_model.attach_mtp()
-    model.language_model.configure_mtp(True)
-    mx.eval(model.parameters())
+def _kept_turn_rig(cache_dir: str, model=None) -> tuple[Model, Scheduler]:
+    if model is None:
+        assert apply_mlx_lm_mtp_patch()
+        mx.random.seed(7)
+        model = Model(_tiny_config(with_vision=False, index_topk=8))
+        model.language_model.attach_mtp()
+        model.language_model.configure_mtp(True)
+        mx.eval(model.parameters())
     sched = Scheduler(
         VLMModelAdapter(model),
         _SpaceTok(),
@@ -3114,8 +3115,16 @@ def _kept_turn_rig(cache_dir: str) -> tuple[Model, Scheduler]:
     return model, sched
 
 
-def _run_rounds(cache_dir: str, rounds: list[list[int]], *, keep: bool, echo: bool):
-    _, sched = _kept_turn_rig(cache_dir)
+def _run_rounds(
+    model,
+    cache_dir: str,
+    rounds: list[list[int]],
+    *,
+    keep: bool,
+    echo: bool = True,
+):
+    """Run conversation rounds; model None builds the Mistral Large 5 MTP rig."""
+    _, sched = _kept_turn_rig(cache_dir, model)
     rebuilds = []
     rebuild = sched.block_aware_cache.reconstruct_cache
     sched.block_aware_cache.reconstruct_cache = lambda table, **kw: (
@@ -3188,7 +3197,7 @@ def test_scheduler_hands_a_finished_turn_its_cache_on_the_next_turn(
         caplog.clear()
         heads.clear()
         turns, rebuilds = _run_rounds(
-            str(tmp_path / str(keep)), rounds, keep=keep, echo=echo
+            None, str(tmp_path / str(keep)), rounds, keep=keep, echo=echo
         )
         primed = [
             int(count)

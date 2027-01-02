@@ -185,8 +185,9 @@ def test_mistral_large5_small_chunk_does_not_price_a_large_one():
     sched._set_model_info_for_monitor()
 
     gib = 1024**3
+    # A 306-token chunk that peaked 4 GiB above where it started.
     sched._record_chunk_transient(
-        306, 195 * gib, 199 * gib, request_id="r", loop_label="t", kv_len=48_846
+        306, peak_growth_bytes=4 * gib, request_id="r", loop_label="t", kv_len=48_846
     )
     predicted = sched._predicted_chunk_transient(7410, 82_702)
 

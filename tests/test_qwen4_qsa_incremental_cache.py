@@ -362,8 +362,10 @@ def test_scheduler_hands_a_finished_qsa_turn_to_the_next_turn(tmp_path, monkeypa
     model = importlib.import_module("mlx_vlm.models.qwen4_exp").Model(config)
     mx.eval(model.parameters())
 
+    # echo=False: the next prompt does not repeat the reply, so the local
+    # reply-end restore stays out and only the kept-turn handoff is compared.
     from_blocks, block_rebuilds = _run_rounds(
-        model, str(tmp_path / "blocks"), rounds, keep=False
+        model, str(tmp_path / "blocks"), rounds, keep=False, echo=False
     )
 
     keep, sizes = scheduler._KeptTurnCache, []
@@ -377,7 +379,9 @@ def test_scheduler_hands_a_finished_qsa_turn_to_the_next_turn(tmp_path, monkeypa
         return keep(**kept)
 
     monkeypatch.setattr(scheduler, "_KeptTurnCache", weigh)
-    kept, kept_rebuilds = _run_rounds(model, str(tmp_path / "kept"), rounds, keep=True)
+    kept, kept_rebuilds = _run_rounds(
+        model, str(tmp_path / "kept"), rounds, keep=True, echo=False
+    )
 
     assert kept == from_blocks
     assert len(block_rebuilds) - len(kept_rebuilds) == 2
