@@ -2694,6 +2694,23 @@ def test_kv_affine8_rows_decode_within_one_code_step() -> None:
         assert mx.array_equal(picked, mx.take(full[0, 0], idx, axis=0)).item()
 
 
+@pytest.mark.parametrize("lengths", [(37, 12, 90), tuple(range(20, 56))])
+def test_kv_affine8_gather_rows_reads_each_request_its_own_rows(
+    lengths: tuple[int, ...],
+) -> None:
+    mx.random.seed(6)
+    tables = [
+        kv_affine8.pack((mx.random.normal((1, n, 128)) * 3).astype(mx.bfloat16))
+        for n in lengths
+    ]
+    idx = mx.stack([mx.random.randint(0, n, (2, 9)).astype(mx.int32) for n in lengths])
+    picked = kv_affine8.gather_rows(tables, idx, mx.bfloat16)
+    assert picked.shape == (len(lengths), 2, 9, 128)
+    for b, table in enumerate(tables):
+        want = mx.take(kv_affine8.unpack(table, mx.bfloat16)[0], idx[b], axis=0)
+        assert mx.array_equal(picked[b], want).item()
+
+
 @needs_metal
 @pytest.mark.parametrize(
     ("head_dim", "q_len", "kv_len", "topk"),

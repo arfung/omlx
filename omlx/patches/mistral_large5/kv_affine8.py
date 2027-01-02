@@ -10,6 +10,8 @@ from .kernels import _get_kernel
 GROUP = 64
 _SPAN = 16
 _F16_MAX = 65504.0
+# A Metal kernel takes at most 31 buffers, so larger batches gather in groups.
+_GATHER_ROWS_MAX = 16
 
 
 def row_width(width: int) -> int:
@@ -160,6 +162,52 @@ def gather(rows: mx.array, idx: mx.array, dtype: mx.Dtype) -> mx.array:
         grid=(width // _SPAN, picks, n_query),
         threadgroup=(width // _SPAN, 16, 1),
         output_shapes=[(1, n_query, picks, width)],
+        output_dtypes=[dtype],
+    )
+    return out
+
+
+def gather_rows(rows: list[mx.array], idx: mx.array, dtype: mx.Dtype) -> mx.array:
+    """``gather`` for several requests at once, each picking from its own rows.
+
+    ``rows[b]`` is ``[1, N_b, row_width(W)]`` and ``idx`` is ``[B, R, K]``; the
+    result is ``[B, R, K, W]``.
+    """
+    batch, n_query, picks = idx.shape
+    if mx.default_device() != mx.gpu or idx.size == 0:
+        return mx.concatenate(
+            [gather(one, idx[b : b + 1], dtype) for b, one in enumerate(rows)], axis=0
+        )
+    if batch > _GATHER_ROWS_MAX:
+        return mx.concatenate(
+            [
+                gather_rows(
+                    rows[b : b + _GATHER_ROWS_MAX], idx[b : b + _GATHER_ROWS_MAX], dtype
+                )
+                for b in range(0, batch, _GATHER_ROWS_MAX)
+            ],
+            axis=0,
+        )
+    width = _vector_width(rows[0].shape[-1])
+    names = [f"rows{b}" for b in range(batch)]
+    select = "".join(
+        f"    if (thread_position_in_grid.z / R == {b}) rows = {name};\n"
+        for b, name in enumerate(names[1:], 1)
+    )
+    kernel = _get_kernel(
+        f"ml5_kv_affine8_gather_rows{batch}",
+        [*names, "idx"],
+        ["out"],
+        "    const device uint8_t* rows = rows0;\n"
+        + select
+        + _UNPACK_SOURCE.replace("ROW_INDEX", "idx[size_t(r) * PICKS + j]"),
+    )
+    (out,) = kernel(
+        inputs=[*rows, idx.astype(mx.int32)],
+        template=[("T_OUT", dtype), ("W", width), ("PICKS", picks), ("R", n_query)],
+        grid=(width // _SPAN, picks, batch * n_query),
+        threadgroup=(width // _SPAN, 16, 1),
+        output_shapes=[(batch, n_query, picks, width)],
         output_dtypes=[dtype],
     )
     return out

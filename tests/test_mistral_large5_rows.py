@@ -8,6 +8,7 @@ from test_mistral_large5 import _tiny_config
 
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.rows_cache import SparseRows
+from omlx.patches.mistral_large5.sparse_mqa import MistralSparseMQAAttention
 from omlx.patches.mlx_lm_mtp.batch_generator import _merge_row_caches
 from omlx.scheduler import _extend_cache_layer, _patched_merge_caches
 
@@ -107,6 +108,26 @@ def test_joined_batch_step_packs_each_request_its_own_8bit_rows():
     (sparse,) = _sparse_layers(batch)
     assert [row.caches[0].keys.dtype for row in sparse.rows] == [mx.uint8, mx.uint8]
     assert sparse.offset.tolist() == [len(p) + 4 for p in PREFIXES]
+
+
+def test_right_padded_rows_attend_only_their_valid_tokens(lm):
+    index, attn = next(
+        (i, layer.self_attn)
+        for i, layer in enumerate(lm.model.layers)
+        if type(layer.self_attn) is MistralSparseMQAAttention
+    )
+    x = mx.random.normal((2, 3, lm.config.hidden_size))
+    rows = SparseRows([_prefilled(lm, p)[index] for p in PREFIXES])
+    rows.prepare(lengths=[3, 1])
+    got, _ = attn(x, cache=rows)
+    rows.finalize()
+
+    want_long, _ = attn(x[:1], mask="causal", cache=_prefilled(lm, PREFIXES[0])[index])
+    want_short, _ = attn(x[1:, :1], cache=_prefilled(lm, PREFIXES[1])[index])
+    assert mx.max(mx.abs(got[:1] - want_long)).item() < TOL
+    assert mx.max(mx.abs(got[1:, :1] - want_short)).item() < TOL
+    assert mx.max(mx.abs(got[1:, 1:])).item() == 0
+    assert rows.offset.tolist() == [len(PREFIXES[0]) + 3, len(PREFIXES[1]) + 1]
 
 
 @pytest.mark.parametrize("accepted", [[0, 3], [2, 1], [3, 3], [1, 1], [3, 0]])
