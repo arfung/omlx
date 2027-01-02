@@ -13,6 +13,7 @@ from mlx_vlm.models.base import LanguageModelOutput
 from mlx_vlm.speculative.cache_state import _trim_append_caches
 
 from .. import qwen35_verify_qmm
+from ..m5_gather_qmm import _on_nax_host
 from ..mlx_lm_mtp import prompt_priming
 from ..mlx_lm_mtp.draft_scan import draft_scan_rows
 from ..moe_verify_gather import ExpertReads
@@ -395,7 +396,10 @@ class LanguageModel(nn.Module):
         self.unemb_logits_in_fp32 = bool(config.unemb_logits_in_fp32)
         self._omlx_mtp_decode_enabled = False
         self._omlx_mtp_chain = False
-        self._omlx_mtp_max_batch = 2
+        # Up to eight requests draft together on M5 GPUs, where batched MTP
+        # beats plain batched decode; on M1-M4 it loses from four requests on,
+        # so two draft together there.
+        self._omlx_mtp_max_batch = 8 if _on_nax_host() else 2
         self._omlx_mtp_depth = 3
         self._omlx_mtp_depth_fixed = False
         if not config.tie_word_embeddings:

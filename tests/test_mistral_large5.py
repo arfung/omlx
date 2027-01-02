@@ -3236,7 +3236,11 @@ def test_batched_mtp_drafts_match_ragged_serial_heads() -> None:
     assert [job[1].mtp_cache[0].offset for job in jobs] == [3, 4]
 
 
-def test_batched_mtp_stops_above_two_rows() -> None:
+@pytest.mark.parametrize("nax, cap", [(True, 8), (False, 2)])
+def test_batched_mtp_stops_above_its_gpus_cap(monkeypatch, nax, cap) -> None:
+    from omlx.patches.mistral_large5 import language
+
+    monkeypatch.setattr(language, "_on_nax_host", lambda: nax)
     model = Model(_tiny_config())
     model.language_model.attach_mtp()
     model.language_model.configure_mtp(True)
@@ -3250,8 +3254,8 @@ def test_batched_mtp_stops_above_two_rows() -> None:
             logits_processors=[None] * rows,
         )
 
-    assert mtp_bg._is_mtp_batch_eligible(batch(2))
-    assert not mtp_bg._is_mtp_batch_eligible(batch(3))
+    assert mtp_bg._is_mtp_batch_eligible(batch(cap))
+    assert not mtp_bg._is_mtp_batch_eligible(batch(cap + 1))
 
 
 @needs_metal
