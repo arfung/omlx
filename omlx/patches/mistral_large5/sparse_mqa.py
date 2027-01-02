@@ -390,6 +390,39 @@ class MistralSparseMQAAttention(nn.Module):
             scale=self.scale,
         )
 
+    def _joined_sparse_mqa(
+        self,
+        queries: mx.array,
+        rows: list[tuple[mx.array, mx.array, mx.array]],
+    ) -> mx.array:
+        """One attention call for requests that each picked from their own cache."""
+        batch, _, q_len, _ = queries.shape
+        topk = rows[0][2].shape[-1]
+        q_pos = mx.array(
+            [list(range(keys.shape[2] - q_len, keys.shape[2])) for keys, _, _ in rows],
+            dtype=mx.int32,
+        )[:, :, None]
+        topk_idx = mx.concatenate([idx for _, _, idx in rows], axis=0)
+        k_sel = kv_affine8.gather_rows(
+            [keys.squeeze(1) for keys, _, _ in rows], topk_idx, queries.dtype
+        )
+        v_sel = kv_affine8.gather_rows(
+            [values.squeeze(1) for _, values, _ in rows], topk_idx, queries.dtype
+        )
+        eff_b = batch * q_len
+        out = mx.fast.scaled_dot_product_attention(
+            queries.transpose(0, 2, 1, 3).reshape(
+                eff_b, self.num_heads, 1, self.head_dim
+            ),
+            k_sel.reshape(eff_b, 1, topk, self.head_dim),
+            v_sel.reshape(eff_b, 1, topk, self.v_head_dim),
+            scale=self.scale,
+            mask=(topk_idx <= q_pos).reshape(eff_b, 1, 1, topk),
+        )
+        return out.reshape(batch, q_len, self.num_heads, self.v_head_dim).transpose(
+            0, 2, 1, 3
+        )
+
     def _full_attention(
         self, queries: mx.array, keys: mx.array, values: mx.array, mask: Any | None
     ) -> mx.array:
@@ -412,33 +445,54 @@ class MistralSparseMQAAttention(nn.Module):
         assert self.indexer is not None
         batch, q_len, _ = x.shape
         lengths = cache.lengths
-        outs: list[mx.array] = []
+        if self.kv_affine8:
+            keys, values = kv_affine8.pack(keys), kv_affine8.pack(values)
+        steps: list[tuple[int, Any, mx.array, mx.array, mx.array | None]] = []
         for i, row in enumerate(cache.rows):
             n = q_len if lengths is None else max(0, min(q_len, lengths[i]))
             if n == 0:
-                outs.append(
-                    mx.zeros((1, self.num_heads, q_len, self.v_head_dim), queries.dtype)
-                )
+                steps.append((0, None, keys, values, None))
                 continue
             xi = x[i : i + 1, :n]
             # The mask a lone request gets from the trunk for this step.
             mask = create_attention_mask(xi, row[0])
-            k_i, v_i = keys[i : i + 1, :, :n], values[i : i + 1, :, :n]
-            if self.kv_affine8:
-                k_i, v_i = kv_affine8.pack(k_i), kv_affine8.pack(v_i)
-            k_i, v_i = row[0].update_and_fetch(k_i, v_i)
-            q_i = queries[i : i + 1, :, :n]
+            k_i, v_i = row[0].update_and_fetch(
+                keys[i : i + 1, :, :n], values[i : i + 1, :, :n]
+            )
             topk_idx = self.indexer(xi, mask=mask, cache=row[1])
-            if topk_idx is not None:
-                out = self._sparse_mqa(q_i, k_i, v_i, topk_idx, mask)
-            else:
-                out = self._full_attention(q_i, k_i, v_i, mask)
-            if n < q_len:
-                out = mx.pad(out, [(0, 0), (0, 0), (0, q_len - n), (0, 0)])
-            outs.append(out)
+            steps.append((n, mask, k_i, v_i, topk_idx))
+        if (
+            batch > 1
+            and q_len <= _SPARSE_MQA_MICRO_CHUNK
+            and all(
+                n == q_len and topk_idx is not None and not isinstance(mask, mx.array)
+                for n, mask, _, _, topk_idx in steps
+            )
+        ):
+            output = self._joined_sparse_mqa(
+                queries, [(k_i, v_i, topk_idx) for _, _, k_i, v_i, topk_idx in steps]
+            )
+        else:
+            outs: list[mx.array] = []
+            for i, (n, mask, k_i, v_i, topk_idx) in enumerate(steps):
+                if n == 0:
+                    outs.append(
+                        mx.zeros(
+                            (1, self.num_heads, q_len, self.v_head_dim), queries.dtype
+                        )
+                    )
+                    continue
+                q_i = queries[i : i + 1, :, :n]
+                if topk_idx is not None:
+                    out = self._sparse_mqa(q_i, k_i, v_i, topk_idx, mask)
+                else:
+                    out = self._full_attention(q_i, k_i, v_i, mask)
+                if n < q_len:
+                    out = mx.pad(out, [(0, 0), (0, 0), (0, q_len - n), (0, 0)])
+                outs.append(out)
+            output = outs[0] if batch == 1 else mx.concatenate(outs, axis=0)
         if lengths is not None:
             cache.lengths = [length - q_len for length in lengths]
-        output = outs[0] if batch == 1 else mx.concatenate(outs, axis=0)
         output = output.transpose(0, 2, 1, 3).reshape(
             batch, q_len, self.num_heads * self.v_head_dim
         )

@@ -10,6 +10,8 @@ from .kernels import _get_kernel
 GROUP = 64
 _SPAN = 16
 _F16_MAX = 65504.0
+# A Metal kernel takes at most 31 buffers, so larger batches gather in groups.
+_GATHER_ROWS_MAX = 16
 
 
 def row_width(width: int) -> int:
@@ -67,6 +69,17 @@ _UNPACK_SOURCE = """
     size_t dst = (size_t(r) * PICKS + j) * W + t * 16;
     for (uint e = 0; e < 16; ++e) {
         out[dst + e] = T_OUT(float(rows[src + e]) * s + b);
+    }
+"""
+
+_COPY_SOURCE = """
+    uint t = thread_position_in_grid.x;
+    uint j = thread_position_in_grid.y;
+    uint r = thread_position_in_grid.z;
+    size_t src = size_t(ROW_INDEX) * W + t * 16;
+    size_t dst = (size_t(r) * PICKS + j) * W + t * 16;
+    for (uint e = 0; e < 16; ++e) {
+        out[dst + e] = rows[src + e];
     }
 """
 
@@ -161,5 +174,66 @@ def gather(rows: mx.array, idx: mx.array, dtype: mx.Dtype) -> mx.array:
         threadgroup=(width // _SPAN, 16, 1),
         output_shapes=[(1, n_query, picks, width)],
         output_dtypes=[dtype],
+    )
+    return out
+
+
+def gather_rows(rows: list[mx.array], idx: mx.array, dtype: mx.Dtype) -> mx.array:
+    """Read the rows several requests pick, each from its own ``rows[b]``.
+
+    ``rows[b]`` is ``[1, N_b, W]`` or packed ``[1, N_b, row_width(W)]`` and
+    ``idx`` is ``[B, R, K]``; the result is ``[B, R, K, W]``.
+    """
+    batch, n_query, picks = idx.shape
+    packed = rows[0].dtype == mx.uint8
+    width = _vector_width(rows[0].shape[-1]) if packed else rows[0].shape[-1]
+    if mx.default_device() != mx.gpu or idx.size == 0 or width % _SPAN:
+        return mx.concatenate(
+            [
+                gather(one, idx[b : b + 1], dtype)
+                if packed
+                else mx.take(one[0], idx[b : b + 1], axis=0)
+                for b, one in enumerate(rows)
+            ],
+            axis=0,
+        )
+    if batch > _GATHER_ROWS_MAX:
+        return mx.concatenate(
+            [
+                gather_rows(
+                    rows[b : b + _GATHER_ROWS_MAX], idx[b : b + _GATHER_ROWS_MAX], dtype
+                )
+                for b in range(0, batch, _GATHER_ROWS_MAX)
+            ],
+            axis=0,
+        )
+    names = [f"rows{b}" for b in range(batch)]
+    select = "".join(
+        f"    if (thread_position_in_grid.z / R == {b}) rows = {name};\n"
+        for b, name in enumerate(names[1:], 1)
+    )
+    source = _UNPACK_SOURCE if packed else _COPY_SOURCE
+    kernel = _get_kernel(
+        f"ml5_kv_{'affine8' if packed else 'plain'}_gather_rows{batch}",
+        [*names, "idx"],
+        ["out"],
+        "    const device T_ROW* rows = rows0;\n"
+        + select
+        + source.replace("ROW_INDEX", "idx[size_t(r) * PICKS + j]"),
+    )
+    out_dtype = dtype if packed else rows[0].dtype
+    (out,) = kernel(
+        inputs=[*rows, idx.astype(mx.int32)],
+        template=[
+            ("T_ROW", rows[0].dtype),
+            ("T_OUT", out_dtype),
+            ("W", width),
+            ("PICKS", picks),
+            ("R", n_query),
+        ],
+        grid=(width // _SPAN, picks, batch * n_query),
+        threadgroup=(width // _SPAN, 16, 1),
+        output_shapes=[(batch, n_query, picks, width)],
+        output_dtypes=[out_dtype],
     )
     return out
